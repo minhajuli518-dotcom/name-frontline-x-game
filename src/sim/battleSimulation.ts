@@ -157,7 +157,7 @@ export class BattleSimulation {
       reconSector: 'bravo',
       samCooldown: 0,
       cruiseCooldown: 0,
-      playerTeam: 'blue',
+      playerTeam: this.net.getAssignedTeam(),
       playerRole: role,
       groundWeapon: 'rifle',
       cameraMode: 'third',
@@ -166,7 +166,9 @@ export class BattleSimulation {
   }
 
   setupMatch(mode: BattleMode, role: RoleType, started: boolean): void {
+    const pTeam = this.net.getAssignedTeam();
     this.match = this.createInitialMatchState(mode, role);
+    this.match.playerTeam = pTeam;
     this.match.started = started;
     this.units = [];
     this.projectiles = [];
@@ -214,6 +216,7 @@ export class BattleSimulation {
       hp: 2000,
       maxHp: 2000,
       breached: false,
+      breachedBy: null,
       captureProgress: 0,
     }));
 
@@ -238,14 +241,15 @@ export class BattleSimulation {
       });
     });
 
-    this.spawnTeamRoster('blue', mode, role);
-    this.spawnTeamRoster('red', mode, null);
+    this.spawnTeamRoster('blue', mode, pTeam === 'blue' ? role : null);
+    this.spawnTeamRoster('red', mode, pTeam === 'red' ? role : null);
 
     if (started) {
+      const enemyName = pTeam === 'blue' ? 'Red' : 'Blue';
       this.pushComms(
         'OVERWATCH-HQ',
         'radar',
-        `Phase 1 active (${mode.toUpperCase()}): Blind Red Forward Radars, then breach Border Gates!`,
+        `Phase 1 active (${mode.toUpperCase()}): Blind ${enemyName} Forward Radars, then breach Border Gates!`,
         'radio',
         120,
       );
@@ -256,50 +260,59 @@ export class BattleSimulation {
     const quotas = { ...MODE_QUOTAS[mode] };
     if (playerRole) {
       quotas[playerRole] = Math.max(0, quotas[playerRole] - 1);
-      this.units.push(this.createUnit(team, playerRole, true, 0));
+      const playerSlot = playerRole === 'radar' ? 0 : 1;
+      this.units.push(this.createUnit(team, playerRole, true, playerSlot, 1));
     }
 
+    let fieldSlot = 0;
     const rolesOrder: RoleType[] = ['radar', 'jet', 'tank', 'mlrs', 'ground'];
     for (const role of rolesOrder) {
       for (let i = 0; i < quotas[role]; i++) {
-        this.units.push(this.createUnit(team, role, false, i));
+        const slotIndex = role === 'radar' ? i : fieldSlot++;
+        this.units.push(this.createUnit(team, role, false, slotIndex, i + 1));
       }
     }
   }
 
-  private createUnit(team: Team, role: RoleType, isPlayer: boolean, index: number): UnitEntity {
-    const sector = SECTORS[index % SECTORS.length];
+  private createUnit(
+    team: Team,
+    role: RoleType,
+    isPlayer: boolean,
+    slotIndex: number,
+    callsignNum = slotIndex + 1,
+  ): UnitEntity {
+    const sector = SECTORS[slotIndex % SECTORS.length];
     const dir = team === 'blue' ? 1 : -1;
-    const laneJitter = ((index % 5) - 2) * 14;
+    const laneJitter = ((slotIndex % 5) - 2) * 14;
     let x = SECTOR_X[sector] + laneJitter;
     let y = 0;
     let z = team === 'blue' ? -135 : 135;
 
     if (role === 'ground') {
-      z = team === 'blue' ? -95 - (index % 4) * 12 : 95 + (index % 4) * 12;
+      z = team === 'blue' ? -95 - (slotIndex % 4) * 12 : 95 + (slotIndex % 4) * 12;
       if (isPlayer) {
         x = -12;
-        z = -58;
+        z = team === 'blue' ? -58 : 58;
       }
     } else if (role === 'tank') {
-      z = team === 'blue' ? -118 - (index % 3) * 14 : 118 + (index % 3) * 14;
+      z = team === 'blue' ? -118 - (slotIndex % 3) * 14 : 118 + (slotIndex % 3) * 14;
       if (isPlayer) {
         x = 6;
-        z = -84;
+        z = team === 'blue' ? -84 : 84;
       }
     } else if (role === 'mlrs') {
       z = team === 'blue' ? -145 : 145;
       if (isPlayer) {
         x = -24;
-        z = -112;
+        z = team === 'blue' ? -112 : 112;
       }
     } else if (role === 'jet') {
-      y = 42 + (index % 4) * 6;
+      y = 42 + (slotIndex % 4) * 6;
       z = team === 'blue' ? -175 : 175;
       if (isPlayer) {
         x = 0;
         y = 46;
-        z = -165;
+        z = team === 'blue' ? -165 : 165;
       }
     } else {
       x = 0;
@@ -312,7 +325,7 @@ export class BattleSimulation {
     const roleTag = role.toUpperCase();
     const callsign = isPlayer
       ? this.net.getCallsign()
-      : `${prefix}-${roleTag}-${String(index + 1).padStart(2, '0')}`;
+      : `${prefix}-${roleTag}-${String(callsignNum).padStart(2, '0')}`;
 
     return {
       id: isPlayer ? 'player-unit' : `ai-${team}-${role}-${this.idCounter++}`,
@@ -341,6 +354,7 @@ export class BattleSimulation {
       lockedBySam: 0,
       respawnTimer: 0,
       sector,
+      spawnSlot: slotIndex,
       speed: role === 'jet' ? 40 : 0,
       alive: true,
     };
@@ -354,19 +368,22 @@ export class BattleSimulation {
     const oldRole = this.match.playerRole;
     if (oldRole === newRole) return;
     this.match.playerRole = newRole;
+    const pTeam = this.match.playerTeam;
 
     const existing = this.getPlayerUnit();
-    const spawn = this.createUnit('blue', newRole, true, 0);
+    const spawn = this.createUnit(pTeam, newRole, true, newRole === 'radar' ? 0 : 1, 1);
     if (existing) {
       Object.assign(existing, spawn);
     } else {
       this.units.unshift(spawn);
     }
 
-    // Rebalance one blue AI slot between oldRole and newRole so roster counts remain faithful
-    const aiFromNew = this.units.find((u) => !u.isPlayer && !u.isRemotePeer && u.team === 'blue' && u.role === newRole);
+    // Rebalance one friendly AI slot between oldRole and newRole so roster counts remain faithful
+    const aiFromNew = this.units.find(
+      (u) => !u.isPlayer && !u.isRemotePeer && u.team === pTeam && u.role === newRole,
+    );
     if (aiFromNew) {
-      const replacement = this.createUnit('blue', oldRole, false, this.idCounter);
+      const replacement = this.createUnit(pTeam, oldRole, false, aiFromNew.spawnSlot, this.idCounter);
       Object.assign(aiFromNew, replacement);
     }
 
@@ -412,6 +429,11 @@ export class BattleSimulation {
 
     this.syncRemotePeers();
     this.drainNetworkEvents();
+
+    if (this.net.isConnected() && this.net.getAssignedTeam() !== this.match.playerTeam) {
+      this.setupMatch(this.match.mode, this.match.playerRole, this.match.started);
+      return;
+    }
 
     if (!this.match.started || this.match.ended) {
       return;
@@ -530,6 +552,7 @@ export class BattleSimulation {
           lockedBySam: 0,
           respawnTimer: 0,
           sector: sectorFromX(peer.x),
+          spawnSlot: 0,
           speed: 0,
           alive: peer.hp > 0,
         };
@@ -562,7 +585,7 @@ export class BattleSimulation {
         const label = typeof p.label === 'string' ? p.label : 'ALLY PING';
         this.pings.push({
           id: `ping-${this.idCounter++}`,
-          team: ev.senderTeam ?? 'blue',
+          team: ev.senderTeam ?? this.match.playerTeam,
           x,
           z,
           label,
@@ -584,7 +607,7 @@ export class BattleSimulation {
   }
 
   private respawnUnit(unit: UnitEntity): void {
-    const fresh = this.createUnit(unit.team, unit.role, unit.isPlayer, this.idCounter);
+    const fresh = this.createUnit(unit.team, unit.role, unit.isPlayer, unit.spawnSlot);
     fresh.id = unit.id;
     fresh.callsign = unit.callsign;
     Object.assign(unit, fresh);
@@ -978,6 +1001,7 @@ export class BattleSimulation {
       vx: Math.sin(yaw) * Math.cos(pitch) * speed,
       vy: Math.sin(pitch) * speed,
       vz: Math.cos(yaw) * Math.cos(pitch) * speed,
+      gravity: 0,
       targetId: null,
       ttl: 1.15,
       damage: unit.isPlayer ? 24 : 11,
@@ -1024,6 +1048,7 @@ export class BattleSimulation {
       vx: Math.sin(yaw) * speed,
       vy: Math.sin(pitch) * speed,
       vz: Math.cos(yaw) * speed,
+      gravity: 0,
       targetId: bestTarget?.id ?? null,
       ttl: 3.4,
       damage: 145,
@@ -1052,6 +1077,7 @@ export class BattleSimulation {
       vx: Math.sin(yaw) * speed,
       vy: Math.sin(pitch) * speed,
       vz: Math.cos(yaw) * speed,
+      gravity: 9.5,
       targetId: null,
       ttl: 2.2,
       damage: 175,
@@ -1065,13 +1091,16 @@ export class BattleSimulation {
     const yaw = unit.turretYaw;
     const range =
       targetX !== undefined && targetZ !== undefined
-        ? dist2D(unit.x, unit.z, targetX, targetZ)
-        : 120;
-    const pitch = clamp(0.28 + range * 0.0014, 0.25, 0.65);
+        ? clamp(dist2D(unit.x, unit.z, targetX, targetZ), 24, 235)
+        : clamp(105 + unit.pitch * 155, 28, 235);
+    const mlrsGravity = 28;
+    const deltaY = 0.4 - 3.4;
 
     for (let i = 0; i < 4; i++) {
       const spreadYaw = yaw + (i - 1.5) * 0.045;
-      const speed = 72 + i * 2;
+      const horizSpeed = 62 + i * 1.6;
+      const flightTime = range / horizSpeed;
+      const vy = (deltaY + 0.5 * mlrsGravity * flightTime * flightTime) / flightTime;
       this.projectiles.push({
         id: `p-${this.idCounter++}`,
         kind: 'rocket',
@@ -1080,11 +1109,12 @@ export class BattleSimulation {
         x: unit.x + Math.sin(spreadYaw) * 2.5,
         y: 3.4,
         z: unit.z + Math.cos(spreadYaw) * 2.5,
-        vx: Math.sin(spreadYaw) * Math.cos(pitch) * speed,
-        vy: Math.sin(pitch) * speed,
-        vz: Math.cos(spreadYaw) * Math.cos(pitch) * speed,
+        vx: Math.sin(spreadYaw) * horizSpeed,
+        vy,
+        vz: Math.cos(spreadYaw) * horizSpeed,
+        gravity: mlrsGravity,
         targetId: null,
-        ttl: 3.6,
+        ttl: Math.max(4.5, flightTime + 1.2),
         damage: 115,
         splashRadius: 11,
       });
@@ -1114,6 +1144,7 @@ export class BattleSimulation {
       vx: Math.sin(unit.yaw) * speed,
       vy: Math.sin(unit.pitch) * speed,
       vz: Math.cos(unit.yaw) * speed,
+      gravity: 0,
       targetId,
       ttl: 3.5,
       damage: 155,
@@ -1135,6 +1166,7 @@ export class BattleSimulation {
       vx: Math.sin(unit.yaw) * unit.speed * 0.65,
       vy: -12,
       vz: Math.cos(unit.yaw) * unit.speed * 0.65,
+      gravity: 26,
       targetId: null,
       ttl: 5.0,
       damage: 340,
@@ -1218,7 +1250,7 @@ export class BattleSimulation {
           r.online = true;
           this.resources.repairsDone++;
           this.resources.credits += 45;
-          this.match.blueScore += 120;
+          this.addScore(engineer.team, 120);
           this.pushComms(
             engineer.callsign,
             'ground',
@@ -1288,9 +1320,10 @@ export class BattleSimulation {
         }
         gate.hp = 0;
         gate.breached = true;
+        gate.breachedBy = player.team;
         this.resources.breachesDone++;
         this.resources.credits += 120;
-        this.match.blueScore += 300;
+        this.addScore(player.team, 300);
         this.spawnExplosion(gate.x, 4, gate.z, 18, 0xf97316, 1.1);
         this.sound.playExplosion(1.3);
         this.sound.playBreachAlarm();
@@ -1337,13 +1370,14 @@ export class BattleSimulation {
       return { ok: false, reason: 'SAM battery reloading...' };
     }
 
-    const enemyTeam: Team = 'red';
+    const friendlyTeam = this.match.playerTeam;
+    const enemyTeam: Team = friendlyTeam === 'blue' ? 'red' : 'blue';
     let target: UnitEntity | null = null;
     if (targetId) {
       target = this.units.find((u) => u.id === targetId && u.alive && u.team === enemyTeam) ?? null;
     }
     if (!target) {
-      // Pick closest enemy jet to blue radar network
+      // Pick closest enemy jet to friendly radar network
       target = this.units.find((u) => u.alive && u.team === enemyTeam && u.role === 'jet') ?? null;
     }
     if (!target) {
@@ -1352,10 +1386,10 @@ export class BattleSimulation {
 
     const sector = sectorFromX(target.x);
     let launcher = this.radars.find(
-      (r) => r.team === 'blue' && r.sector === sector && r.online,
+      (r) => r.team === friendlyTeam && r.sector === sector && r.online,
     );
     if (!launcher) {
-      launcher = this.radars.find((r) => r.team === 'blue' && r.online);
+      launcher = this.radars.find((r) => r.team === friendlyTeam && r.online);
     }
     if (!launcher) {
       this.sound.playRadioStatic();
@@ -1366,7 +1400,7 @@ export class BattleSimulation {
     }
 
     this.match.samCooldown = 3.0;
-    this.launchSamProjectile('blue', launcher, target, 'player-radar');
+    this.launchSamProjectile(friendlyTeam, launcher, target, 'player-radar');
     this.net.sendEvent('sam_launch', { targetId: target.id, sector: launcher.sector });
     this.pushComms(
       'RADAR-CMD',
@@ -1406,18 +1440,19 @@ export class BattleSimulation {
       vx: (dx / d) * speed,
       vy: (dy / d) * speed,
       vz: (dz / d) * speed,
+      gravity: 0,
       targetId: target.id,
       ttl: 4.5,
       damage: 210,
       splashRadius: 10,
     });
-    if (team === 'blue') this.sound.playSamLaunch();
+    if (team === this.match.playerTeam) this.sound.playSamLaunch();
   }
 
   pingLocation(x: number, z: number, label: string): void {
     this.pings.push({
       id: `ping-${this.idCounter++}`,
-      team: 'blue',
+      team: this.match.playerTeam,
       x,
       z,
       label,
@@ -1446,9 +1481,10 @@ export class BattleSimulation {
       return { ok: false, reason: 'Cruise missile battery recharging...' };
     }
     this.match.cruiseCooldown = 14;
+    const friendlyTeam = this.match.playerTeam;
     const startX = 0;
     const startY = 38;
-    const startZ = BLUE_HQ_Z;
+    const startZ = friendlyTeam === 'blue' ? BLUE_HQ_Z : RED_HQ_Z;
     const dx = targetX - startX;
     const dy = 2 - startY;
     const dz = targetZ - startZ;
@@ -1458,7 +1494,7 @@ export class BattleSimulation {
     this.projectiles.push({
       id: `p-${this.idCounter++}`,
       kind: 'cruise',
-      team: 'blue',
+      team: friendlyTeam,
       ownerId: 'player-radar',
       x: startX,
       y: startY,
@@ -1466,6 +1502,7 @@ export class BattleSimulation {
       vx: (dx / d) * speed,
       vy: (dy / d) * speed,
       vz: (dz / d) * speed,
+      gravity: 0,
       targetId: null,
       ttl: 5.5,
       damage: 420,
@@ -1509,10 +1546,8 @@ export class BattleSimulation {
         }
       }
 
-      if (p.kind === 'bomb') {
-        p.vy -= 26 * dt;
-      } else if (p.kind === 'shell') {
-        p.vy -= 9.5 * dt;
+      if (p.gravity > 0 && !p.targetId) {
+        p.vy -= p.gravity * dt;
       }
 
       p.x += p.vx * dt;
@@ -1626,14 +1661,16 @@ export class BattleSimulation {
       }
     }
 
-    // Alert if a BLUE Forward Radar Station went offline
+    // Alert if a friendly Forward Radar Station went offline
+    const friendlyTeam = this.match.playerTeam;
+    const friendlyLabel = friendlyTeam === 'blue' ? 'Blue' : 'Red';
     for (const r of this.radars) {
-      if (r.team === 'blue' && !r.online && this.radarAlertCooldown <= 0) {
+      if (r.team === friendlyTeam && !r.online && this.radarAlertCooldown <= 0) {
         this.radarAlertCooldown = 14;
         this.pushComms(
           'RADAR-CMD',
           'radar',
-          `WARNING: Blue Sector ${r.sector.toUpperCase()} Radar OFFLINE! Engineers needed for repair!`,
+          `WARNING: ${friendlyLabel} Sector ${r.sector.toUpperCase()} Radar OFFLINE! Engineers needed for repair!`,
           'alert',
           0,
         );
@@ -1668,6 +1705,7 @@ export class BattleSimulation {
         g.hp = Math.max(minFloor, g.hp - p.damage);
         if (g.hp <= 0) {
           g.breached = true;
+          g.breachedBy = p.team;
           this.addScore(p.team, 300);
           if (p.ownerId === 'player-unit') {
             this.resources.breachesDone++;
@@ -1767,12 +1805,13 @@ export class BattleSimulation {
     const player = this.getPlayerUnit();
     if (!player) return;
 
-    // Proximity voice from nearest blue teammate within 35m
+    const friendlyTeam = this.match.playerTeam;
+    // Proximity voice from nearest friendly teammate within 35m
     const nearbyAlly = this.units.find(
       (u) =>
         u.alive &&
         !u.isPlayer &&
-        u.team === 'blue' &&
+        u.team === friendlyTeam &&
         u.role !== 'radar' &&
         dist2D(player.x, player.z, u.x, u.z) <= PROXIMITY_VOICE_RANGE,
     );
@@ -1791,12 +1830,13 @@ export class BattleSimulation {
 
     // Long-range sector radio check
     const sector = sectorFromX(player.x);
-    const localRadar = this.radars.find((r) => r.team === 'blue' && r.sector === sector);
+    const localRadar = this.radars.find((r) => r.team === friendlyTeam && r.sector === sector);
     if (localRadar && !localRadar.online) {
+      const teamLabel = friendlyTeam === 'blue' ? 'Blue' : 'Red';
       this.pushComms(
         'RADAR-NET',
         'radar',
-        `[STATIC — Blue Sector ${sector.toUpperCase()} Radar OFFLINE — Radio jammed]`,
+        `[STATIC — ${teamLabel} Sector ${sector.toUpperCase()} Radar OFFLINE — Radio jammed]`,
         'jammed',
         0,
       );
@@ -1806,7 +1846,7 @@ export class BattleSimulation {
   sendQuickCallout(text: string): void {
     const player = this.getPlayerUnit();
     const px = player?.x ?? 0;
-    const pz = player?.z ?? -100;
+    const pz = player?.z ?? (this.match.playerTeam === 'blue' ? -100 : 100);
     this.deliverCommsRespectingRadar(
       this.net.getCallsign(),
       this.match.playerRole,
@@ -1837,7 +1877,9 @@ export class BattleSimulation {
     }
 
     const playerSector = sectorFromX(player.x);
-    const station = this.radars.find((r) => r.team === 'blue' && r.sector === playerSector);
+    const station = this.radars.find(
+      (r) => r.team === this.match.playerTeam && r.sector === playerSector,
+    );
     if (station && !station.online && this.match.playerRole !== 'radar') {
       this.sound.playRadioStatic();
       this.pushComms(
@@ -1876,9 +1918,10 @@ export class BattleSimulation {
   getNearbyAllyCount(): number {
     const player = this.getPlayerUnit();
     if (!player || !player.alive || player.role === 'radar') return 0;
+    const friendlyTeam = this.match.playerTeam;
     let count = 0;
     for (const u of this.units) {
-      if (!u.alive || u.isPlayer || u.team !== 'blue' || u.role === 'radar') continue;
+      if (!u.alive || u.isPlayer || u.team !== friendlyTeam || u.role === 'radar') continue;
       if (dist2D(player.x, player.z, u.x, u.z) <= PROXIMITY_VOICE_RANGE) count++;
     }
     return count;
@@ -1889,18 +1932,21 @@ export class BattleSimulation {
     const player = this.getPlayerUnit();
     if (!player) return true;
     const sector = sectorFromX(player.x);
-    const station = this.radars.find((r) => r.team === 'blue' && r.sector === sector);
+    const station = this.radars.find(
+      (r) => r.team === this.match.playerTeam && r.sector === sector,
+    );
     return station ? station.online : true;
   }
 
   private evaluateMatchPhaseAndWin(): void {
+    const enemyTeam: Team = this.match.playerTeam === 'blue' ? 'red' : 'blue';
     const anyGateBreached = this.gates.some((g) => g.breached);
-    const anyRedRadarDown = this.radars.some((r) => r.team === 'red' && !r.online);
+    const anyEnemyRadarDown = this.radars.some((r) => r.team === enemyTeam && !r.online);
     const anyGateSoftened = this.gates.some((g) => g.hp < g.maxHp * 0.75);
 
     if (anyGateBreached) {
       this.match.phase = 3;
-    } else if (anyRedRadarDown || anyGateSoftened) {
+    } else if (anyEnemyRadarDown || anyGateSoftened) {
       this.match.phase = 2;
     } else {
       this.match.phase = 1;
@@ -1921,6 +1967,16 @@ export class BattleSimulation {
 
     if (this.match.timeRemaining <= 0) {
       this.match.ended = true;
+      const blueBreaches = this.gates.filter((g) => g.breached && g.breachedBy === 'blue').length;
+      const redBreaches = this.gates.filter((g) => g.breached && g.breachedBy === 'red').length;
+
+      if (blueBreaches !== redBreaches) {
+        this.match.winner = blueBreaches > redBreaches ? 'blue' : 'red';
+        const winnerName = this.match.winner === 'blue' ? 'Blue Coalition' : 'Red Iron Guard';
+        this.match.winReason = `Match timer expired — ${winnerName} breached more Border Gates (${blueBreaches} vs ${redBreaches})!`;
+        return;
+      }
+
       const blueDom =
         this.match.blueScore +
         this.hqs.blue.hp * 0.25 +

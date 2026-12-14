@@ -375,8 +375,9 @@ export class HudController {
 
   update(): void {
     const peerCount = this.sim.net.getPeerCount();
+    const pTeam = this.sim.match.playerTeam;
     this.lobbyNetStatus.textContent = this.sim.net.isConnected()
-      ? `Live Room: ${peerCount} Connected (${this.sim.net.getCallsign()})`
+      ? `Live Room: ${peerCount} Connected (${this.sim.net.getCallsign()} • ${pTeam.toUpperCase()})`
       : 'Offline / AI Squad Ready (WS Auto-Sync)';
 
     if (!this.sim.match.started) return;
@@ -428,9 +429,10 @@ export class HudController {
     this.slotRepair.classList.toggle('active', this.sim.match.groundWeapon === 'repair');
 
     const player = this.sim.getPlayerUnit();
+    const friendlyHqPct = pTeam === 'blue' ? bluePct : redPct;
     const hpText =
       this.sim.match.playerRole === 'radar'
-        ? `HQ ${bluePct}%`
+        ? `HQ ${friendlyHqPct}%`
         : player
           ? `${Math.max(0, Math.round(player.hp))}/${player.maxHp}`
           : '0';
@@ -486,7 +488,7 @@ export class HudController {
     // 6. Victory Modal
     if (this.sim.match.ended && this.victoryModal.classList.contains('hidden')) {
       this.victoryTitle.textContent =
-        this.sim.match.winner === 'blue' ? 'VICTORY — BORDER SECURED' : 'DEFEAT — FRONTLINE LOST';
+        this.sim.match.winner === pTeam ? 'VICTORY — BORDER SECURED' : 'DEFEAT — FRONTLINE LOST';
       this.victoryReason.textContent = this.sim.match.winReason;
       this.victoryStats.textContent = `Kills: ${this.sim.resources.kills} | Repairs: ${this.sim.resources.repairsDone} | Gate Breaches: ${this.sim.resources.breachesDone} | Credits Earned: ${this.sim.resources.credits}`;
       this.victoryModal.classList.remove('hidden');
@@ -501,7 +503,7 @@ export class HudController {
     }
 
     for (const r of this.sim.radars) {
-      if (r.team === 'blue' && r.hp < r.maxHp && Math.hypot(r.x - player.x, r.z - player.z) <= 22) {
+      if (r.team === player.team && r.hp < r.maxHp && Math.hypot(r.x - player.x, r.z - player.z) <= 22) {
         this.contextPrompt.textContent = `Sector ${r.sector.toUpperCase()} Radar (${Math.round((r.hp / r.maxHp) * 100)}%) — Hold REPAIR [E] to restore`;
         this.contextPrompt.classList.remove('hidden');
         return;

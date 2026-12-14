@@ -139,9 +139,15 @@ export class TouchControls {
     this.aimPadEl.addEventListener('pointerdown', (e) => {
       this.callbacks.onFirstInteraction?.();
       if (e.pointerType === 'mouse' && e.button === 0) {
+        this.mouseFirePrimary = true;
         this.aimPointerId = e.pointerId;
         this.lastAimX = e.clientX;
         this.lastAimY = e.clientY;
+        try {
+          this.aimPadEl.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore capture errors
+        }
         return;
       }
       if (e.pointerType === 'mouse' && e.button === 2) {
@@ -167,13 +173,23 @@ export class TouchControls {
       if (e.pointerId === this.aimPointerId) {
         this.aimPointerId = null;
       }
-      if (e.button === 0) this.mouseFirePrimary = false;
-      if (e.button === 2) this.mouseFireSecondary = false;
+      if (e.button === 0 || e.type === 'pointercancel') this.mouseFirePrimary = false;
+      if (e.button === 2 || e.type === 'pointercancel') this.mouseFireSecondary = false;
     };
 
     this.aimPadEl.addEventListener('pointerup', releaseAim);
     this.aimPadEl.addEventListener('pointercancel', releaseAim);
     this.aimPadEl.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    window.addEventListener('blur', () => {
+      this.mouseFirePrimary = false;
+      this.mouseFireSecondary = false;
+      this.touchFirePrimary = false;
+      this.touchFireSecondary = false;
+      this.touchRepairHold = false;
+      this.aimPointerId = null;
+      this.keys.clear();
+    });
   }
 
   private bindActionButtons(params: {

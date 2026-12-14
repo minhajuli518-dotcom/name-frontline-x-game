@@ -8,7 +8,7 @@ export class RadarConsole {
   private readoutEl: HTMLElement;
   private selectedTargetId: string | null = null;
   private cursorWorldX = 0;
-  private cursorWorldZ = 75;
+  private cursorWorldZ: number | null = null;
   private minimized = false;
 
   constructor(params: {
@@ -38,21 +38,24 @@ export class RadarConsole {
 
     params.pingBtn.addEventListener('click', () => {
       const sector = sectorFromX(this.cursorWorldX);
+      const targetZ = this.getCursorZ(params.sim);
       params.sim.pingLocation(
         this.cursorWorldX,
-        this.cursorWorldZ,
+        targetZ,
         `Sector ${sector.toUpperCase()} Priority`,
       );
     });
 
     params.reconBtn.addEventListener('click', () => {
-      const offline = params.sim.radars.find((r) => r.team === 'blue' && !r.online);
+      const friendlyTeam = params.sim.match.playerTeam;
+      const offline = params.sim.radars.find((r) => r.team === friendlyTeam && !r.online);
       const sector = offline ? offline.sector : sectorFromX(this.cursorWorldX);
       params.sim.deployReconDrone(sector);
     });
 
     params.cruiseBtn.addEventListener('click', () => {
-      const res = params.sim.launchCruiseStrike(this.cursorWorldX, this.cursorWorldZ);
+      const targetZ = this.getCursorZ(params.sim);
+      const res = params.sim.launchCruiseStrike(this.cursorWorldX, targetZ);
       this.readoutEl.textContent = res.reason;
     });
 
@@ -61,6 +64,11 @@ export class RadarConsole {
       this.canvas.classList.toggle('hidden', this.minimized);
       params.minimizeBtn.textContent = this.minimized ? 'Expand' : 'Compact';
     });
+  }
+
+  private getCursorZ(sim: BattleSimulation): number {
+    if (this.cursorWorldZ !== null) return this.cursorWorldZ;
+    return sim.match.playerTeam === 'blue' ? 75 : -75;
   }
 
   private worldToCanvas(wx: number, wz: number, w: number, h: number): [number, number] {
@@ -84,11 +92,13 @@ export class RadarConsole {
     this.cursorWorldX = wx;
     this.cursorWorldZ = wz;
 
+    const enemyTeam = sim.match.playerTeam === 'blue' ? 'red' : 'blue';
+
     // Select nearest visible hostile air or armor unit near tap
     let nearestId: string | null = null;
     let bestD = 32;
     for (const u of sim.units) {
-      if (!u.alive || u.team !== 'red' || u.role === 'radar') continue;
+      if (!u.alive || u.team !== enemyTeam || u.role === 'radar') continue;
       const d = Math.hypot(u.x - wx, u.z - wz);
       if (d < bestD) {
         bestD = d;
@@ -110,6 +120,9 @@ export class RadarConsole {
     const isRadar = sim.match.playerRole === 'radar' && sim.match.started && !sim.match.ended;
     this.panel.classList.toggle('hidden', !isRadar);
     if (!isRadar || this.minimized || !this.ctx) return;
+
+    const friendlyTeam = sim.match.playerTeam;
+    const enemyTeam = friendlyTeam === 'blue' ? 'red' : 'blue';
 
     const isAmber = sim.armory.equippedHudTheme === 'desert_amber';
     this.panel.classList.toggle('amber-theme', isAmber);
@@ -133,7 +146,7 @@ export class RadarConsole {
     ];
 
     for (const sb of sectorBounds) {
-      const station = sim.radars.find((r) => r.team === 'blue' && r.sector === sb.id);
+      const station = sim.radars.find((r) => r.team === friendlyTeam && r.sector === sb.id);
       const reconCovered = sim.match.reconDroneTimer > 0 && sim.match.reconSector === sb.id;
       if (station && !station.online && !reconCovered) {
         ctx.fillStyle = 'rgba(249, 115, 22, 0.12)';
@@ -193,13 +206,14 @@ export class RadarConsole {
       ctx.stroke();
     }
 
-    // Draw units (respecting offline blue radar blind spots for distant enemy ground/air)
+    // Draw units (respecting offline friendly radar blind spots for distant enemy ground/air)
     for (const u of sim.units) {
       if (!u.alive || u.role === 'radar') continue;
-      if (u.team === 'red') {
-        const station = sim.radars.find((r) => r.team === 'blue' && r.sector === u.sector);
+      if (u.team === enemyTeam) {
+        const station = sim.radars.find((r) => r.team === friendlyTeam && r.sector === u.sector);
         const recon = sim.match.reconDroneTimer > 0 && sim.match.reconSector === u.sector;
-        if (station && !station.online && !recon && u.z > 20) {
+        const deepInEnemySide = friendlyTeam === 'blue' ? u.z > 20 : u.z < -20;
+        if (station && !station.online && !recon && deepInEnemySide) {
           continue;
         }
       }
@@ -235,7 +249,7 @@ export class RadarConsole {
     }
 
     // Cursor crosshair
-    const [cx, cy] = this.worldToCanvas(this.cursorWorldX, this.cursorWorldZ, w, h);
+    const [cx, cy] = this.worldToCanvas(this.cursorWorldX, this.getCursorZ(sim), w, h);
     ctx.strokeStyle = primaryHex;
     ctx.lineWidth = 1.2;
     ctx.beginPath();

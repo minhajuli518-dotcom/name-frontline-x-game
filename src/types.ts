@@ -52,6 +52,7 @@ export interface UnitEntity {
   lockedBySam: number;
   respawnTimer: number;
   sector: SectorId;
+  spawnSlot: number;
   speed: number;
   alive: boolean;
 }
@@ -75,6 +76,7 @@ export interface BorderGate {
   hp: number;
   maxHp: number;
   breached: boolean;
+  breachedBy: Team | null;
   captureProgress: number;
 }
 
@@ -107,6 +109,7 @@ export interface Projectile {
   vx: number;
   vy: number;
   vz: number;
+  gravity: number;
   targetId: string | null;
   ttl: number;
   damage: number;

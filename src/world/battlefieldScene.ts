@@ -71,6 +71,7 @@ export class BattlefieldScene {
   private repairDroneMesh: THREE.Group;
 
   private currentCamo: CamoId = 'savanna_tan';
+  private playerTeam: Team = 'blue';
 
   private sharedBulletGeo = new THREE.SphereGeometry(0.18, 6, 6);
   private sharedShellGeo = new THREE.SphereGeometry(0.38, 8, 8);
@@ -574,13 +575,13 @@ export class BattlefieldScene {
   private createUnitMesh(unit: UnitEntity): UnitMeshHandle {
     const root = new THREE.Group();
     const isBlue = unit.team === 'blue';
-    const isNightOps = isBlue && this.currentCamo === 'night_ops';
+    const isNightOps = unit.team === this.playerTeam && this.currentCamo === 'night_ops';
 
-    const primaryArmor = isBlue
-      ? isNightOps
-        ? 0x263241
-        : 0x3f6e8e
-      : 0x8d3b32;
+    const primaryArmor = isNightOps
+      ? 0x263241
+      : isBlue
+        ? 0x3f6e8e
+        : 0x8d3b32;
     const accentColor = isBlue ? 0x38bdf8 : 0xf87171;
     const armorMat = new THREE.MeshStandardMaterial({
       color: primaryArmor,
@@ -718,9 +719,12 @@ export class BattlefieldScene {
   setCamo(camo: CamoId): void {
     if (this.currentCamo === camo) return;
     this.currentCamo = camo;
-    // Rebuild blue unit meshes on next frame to reflect camo
+    this.rebuildTeamUnitMeshes(this.playerTeam);
+  }
+
+  private rebuildTeamUnitMeshes(team: Team): void {
     for (const [id, handle] of this.unitMeshes.entries()) {
-      if (handle.team === 'blue') {
+      if (handle.team === team) {
         this.scene.remove(handle.root);
         this.unitMeshes.delete(id);
       }
@@ -739,6 +743,7 @@ export class BattlefieldScene {
     repairBeam: RepairBeamEffect | null;
     droneActive: boolean;
     playerUnit: UnitEntity | null;
+    playerTeam: Team;
     playerRole: RoleType;
     cameraMode: CameraMode;
     dt: number;
@@ -756,11 +761,20 @@ export class BattlefieldScene {
       repairBeam,
       droneActive,
       playerUnit,
+      playerTeam,
       playerRole,
       cameraMode,
       dt,
       timeNow,
     } = params;
+
+    if (playerTeam !== this.playerTeam) {
+      this.playerTeam = playerTeam;
+      if (this.currentCamo === 'night_ops') {
+        this.rebuildTeamUnitMeshes('blue');
+        this.rebuildTeamUnitMeshes('red');
+      }
+    }
 
     // 1. Sync units
     const seenUnits = new Set<string>();
@@ -998,7 +1012,7 @@ export class BattlefieldScene {
     }
 
     // 10. Update Camera
-    this.updateCamera(playerUnit, playerRole, cameraMode, dt, timeNow);
+    this.updateCamera(playerUnit, playerTeam, playerRole, cameraMode, dt, timeNow);
 
     if (this.renderer && this.webglReady) {
       this.renderer.render(this.scene, this.camera);
@@ -1007,6 +1021,7 @@ export class BattlefieldScene {
 
   private updateCamera(
     player: UnitEntity | null,
+    playerTeam: Team,
     role: RoleType,
     cameraMode: CameraMode,
     dt: number,
@@ -1015,11 +1030,13 @@ export class BattlefieldScene {
     const smooth = Math.min(1, dt * 10);
 
     if (role === 'radar' || !player || !player.alive) {
-      // Elevated command satellite drone orbit over frontline
+      // Elevated command satellite drone orbit over friendly frontline
       const orbitX = Math.sin(timeNow * 0.11) * 55;
-      const desiredPos = new THREE.Vector3(orbitX, 138, -145);
+      const orbitZ = playerTeam === 'blue' ? -145 : 145;
+      const lookZ = playerTeam === 'blue' ? 10 : -10;
+      const desiredPos = new THREE.Vector3(orbitX, 138, orbitZ);
       this.camera.position.lerp(desiredPos, smooth);
-      this.camera.lookAt(0, 4, 10);
+      this.camera.lookAt(0, 4, lookZ);
       return;
     }
 

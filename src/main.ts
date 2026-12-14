@@ -96,6 +96,7 @@ function bootstrap(): void {
       repairBeam: sim.repairBeam,
       droneActive: sim.resources.droneActiveTimer > 0,
       playerUnit: sim.getPlayerUnit(),
+      playerTeam: sim.match.playerTeam,
       playerRole: sim.match.playerRole,
       cameraMode: sim.match.cameraMode,
       dt,
