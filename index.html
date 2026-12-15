@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta
+      name="description"
+      content="Frontline X — Mobile-first 3D combined-arms 5v5 and 50v50 war game featuring live Radar & SAM command, ground engineers, armor, and fighter jets."
+    />
+    <title>Frontline X — Combined-Arms Tactical Battlefield</title>
+  </head>
+  <body>
+    <main id="game-root">
+      <canvas id="battlefield-canvas" aria-label="Frontline X 3D Battlefield"></canvas>
+      <div id="aim-pad" class="hidden" aria-label="Touch Aim Surface"></div>
+
+      <!-- DEPLOYMENT LOBBY -->
+      <section id="lobby-overlay" aria-label="Deployment Lobby">
+        <div class="lobby-shell">
+          <header class="lobby-header">
+            <div class="lobby-brand">
+              <h1>FRONTLINE X</h1>
+              <p>Combined-Arms 3D Warfare: Ground Squads, Armor, Strike Jets &amp; Human Radar Defense</p>
+            </div>
+            <div class="lobby-meta">
+              <span id="lobby-net-status" class="net-pill">Connecting Room...</span>
+              <button id="btn-open-armory" type="button" class="btn-secondary">Armory &amp; Store</button>
+            </div>
+          </header>
+
+          <div>
+            <p class="section-label">1. Select Battle Scale</p>
+            <div class="mode-row">
+              <button id="mode-5v5" type="button" class="mode-btn active">
+                <strong>5v5 Tactical Squad</strong>
+                <span>1 Radar SAM Commander + 4 Flex Air, Armor &amp; Ground Combat Engineers</span>
+              </button>
+              <button id="mode-50v50" type="button" class="mode-btn">
+                <strong>50v50 Grand War</strong>
+                <span>100 Combatants: 2 Radar Cmdrs, 8 Jets, 8 Tanks, 4 MLRS &amp; 28 Infantry/side</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p class="section-label">2. Choose Starting Role (Switch Anytime In-Match)</p>
+            <div class="role-grid">
+              <button id="select-role-ground" type="button" class="role-card active">
+                <span class="role-tag">CoD-Style Infantry</span>
+                <strong>Ground Engineer</strong>
+                <p>Assault Rifle, Stinger AT/AA, Repair Wrench/Drone for Radars &amp; Tanks, Gate Demolition.</p>
+              </button>
+              <button id="select-role-radar" type="button" class="role-card">
+                <span class="role-tag">Air Defense HQ</span>
+                <strong>Radar &amp; SAM Cmdr</strong>
+                <p>Control the radar sweep, lock &amp; fire SAMs at hostile jets, ping threats, call Cruise Strikes.</p>
+              </button>
+              <button id="select-role-tank" type="button" class="role-card">
+                <span class="role-tag">Heavy Armor</span>
+                <strong>Main Battle Tank</strong>
+                <p>120mm cannon, independent turret, pushes lanes and breaks weakened Border Gates up close.</p>
+              </button>
+              <button id="select-role-mlrs" type="button" class="role-card">
+                <span class="role-tag">Rocket Artillery</span>
+                <strong>MLRS Launcher</strong>
+                <p>Mobile 4-rocket salvo barrage built to crush Forward Radar Stations and enemy armor.</p>
+              </button>
+              <button id="select-role-jet" type="button" class="role-card">
+                <span class="role-tag">Air Superiority</span>
+                <strong>Strike Fighter Jet</strong>
+                <p>Dogfight enemy wings, bomb Radar towers &amp; Border Gates, pop IR Flares against SAM locks.</p>
+              </button>
+            </div>
+          </div>
+
+          <div class="phases-strip">
+            <div class="phase-box">
+              <strong>Phase 1 — Blind Radar</strong>
+              <span>Cripple enemy Forward Radars below 25% HP to create SAM &amp; radio blind spots.</span>
+            </div>
+            <div class="phase-box">
+              <strong>Phase 2 — Breach Border</strong>
+              <span>Air/MLRS softens Gates to 30%; Ground Troops or close Tanks must finish the breach.</span>
+            </div>
+            <div class="phase-box">
+              <strong>Phase 3 — Destroy HQ</strong>
+              <span>Push through breached corridors to destroy the enemy Main Radar Control Center.</span>
+            </div>
+          </div>
+
+          <div class="lobby-actions">
+            <span style="font-size: 0.78rem; color: var(--text-muted)">
+              Mobile: Left Thumbstick + Right Drag Aim | Desktop: WASD + Drag + Space / E / F / V
+            </span>
+            <button id="btn-deploy" type="button" class="btn-primary">DEPLOY TO FRONTLINE</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- IN-MATCH HUD -->
+      <section id="hud-layer" class="hidden" aria-label="Battlefield HUD">
+        <header class="hud-topbar">
+          <div class="hq-cluster blue">
+            <div class="hq-bar-wrap">
+              <div class="hq-label blue"><span>BLUE HQ</span><span id="blue-hq-hp">100%</span></div>
+              <div class="hp-track"><div id="blue-hq-fill" class="hp-fill blue" style="width: 100%"></div></div>
+            </div>
+            <div class="radar-leds">
+              <span id="blue-rad-alpha" class="led online-blue">R-A</span>
+              <span id="blue-rad-bravo" class="led online-blue">R-B</span>
+              <span id="blue-rad-charlie" class="led online-blue">R-C</span>
+            </div>
+          </div>
+
+          <div class="phase-center">
+            <div id="phase-label" class="phase-title">PHASE 1: BLIND ENEMY RADAR</div>
+            <div class="gate-timer-row">
+              <span id="gate-alpha" class="gate-chip">A:100%</span>
+              <span id="gate-bravo" class="gate-chip">B:100%</span>
+              <span id="gate-charlie" class="gate-chip">C:100%</span>
+              <span id="match-clock" class="match-clock">10:00</span>
+            </div>
+          </div>
+
+          <div class="hq-cluster red">
+            <div class="hq-bar-wrap">
+              <div class="hq-label red"><span>RED HQ</span><span id="red-hq-hp">100%</span></div>
+              <div class="hp-track"><div id="red-hq-fill" class="hp-fill red" style="width: 100%"></div></div>
+            </div>
+            <div class="radar-leds">
+              <span id="red-rad-alpha" class="led online-red">R-A</span>
+              <span id="red-rad-bravo" class="led online-red">R-B</span>
+              <span id="red-rad-charlie" class="led online-red">R-C</span>
+            </div>
+          </div>
+
+          <div class="hud-top-actions">
+            <button id="btn-switch-role" type="button" class="hud-mini-btn">Role</button>
+            <button id="btn-hud-armory" type="button" class="hud-mini-btn">Armory</button>
+            <button id="btn-mute" type="button" class="hud-mini-btn">Audio On</button>
+          </div>
+        </header>
+
+        <div class="hud-left-rail">
+          <div class="minimap-wrap">
+            <canvas id="minimap-canvas" width="128" height="128"></canvas>
+            <div class="comms-panel interactive">
+              <div class="comms-status">
+                <span id="comms-prox-status" class="prox-on">PROX 35m: 0 Allies</span>
+                <span id="comms-radio-status" class="prox-on">RADIO: CLEAR</span>
+              </div>
+              <div id="comms-feed" class="comms-feed"></div>
+              <div class="quick-voice-row">
+                <button id="comms-repair" type="button">Need Repair</button>
+                <button id="comms-air" type="button">Air Alert</button>
+                <button id="comms-breach" type="button">Breach!</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="crosshair"></div>
+        <div id="sam-lock-banner" class="hidden">MISSILE LOCK WARNING — DEPLOY FLARES [F]!</div>
+        <div id="context-prompt" class="hidden"></div>
+
+        <div class="hud-bottom-center">
+          <div id="weapon-slots" class="weapon-slots">
+            <button id="slot-rifle" type="button" class="slot-btn active">1 Rifle</button>
+            <button id="slot-stinger" type="button" class="slot-btn">2 Stinger</button>
+            <button id="slot-repair" type="button" class="slot-btn">3 Repair</button>
+          </div>
+          <div class="player-vitals">
+            <span id="vital-hp">HP 140/140</span>
+            <span id="vital-scrap">SCRAP 160</span>
+            <span id="vital-credits">CR 450</span>
+            <span id="vital-tool">WRENCH</span>
+          </div>
+        </div>
+
+        <div id="touch-joystick" aria-label="Movement Joystick">
+          <div id="joystick-knob"></div>
+        </div>
+
+        <div id="touch-action-cluster" class="touch-action-cluster">
+          <button id="btn-repair-action" type="button" class="action-pad-btn repair-btn">REPAIR</button>
+          <button id="btn-breach-action" type="button" class="action-pad-btn breach-btn">BREACH</button>
+          <button id="btn-cam-toggle" type="button" class="action-pad-btn">ADS/CAM</button>
+          <button id="btn-flare" type="button" class="action-pad-btn">FLARES</button>
+          <button id="btn-secondary" type="button" class="action-pad-btn">STINGER</button>
+          <button id="btn-fire" type="button" class="action-pad-btn fire-btn">FIRE</button>
+        </div>
+
+        <!-- RADAR & SAM COMMANDER CONSOLE -->
+        <aside id="radar-console-panel" class="hidden interactive" aria-label="Radar Command Console">
+          <div class="radar-head">
+            <strong>AIR DEFENSE RADAR CONSOLE</strong>
+            <button id="btn-radar-minimize" type="button" class="hud-mini-btn">Compact</button>
+          </div>
+          <canvas id="radar-console-canvas" width="380" height="380"></canvas>
+          <div id="radar-target-readout" class="radar-target-readout">
+            <span>Tap hostile aircraft blip to lock SAM</span>
+          </div>
+          <div class="radar-cmd-grid">
+            <button id="btn-sam-fire" type="button" class="btn-primary">FIRE SAM</button>
+            <button id="btn-radar-ping" type="button" class="btn-secondary">PING SECTOR</button>
+            <button id="btn-recon-drone" type="button" class="btn-secondary">RECON DRONE</button>
+            <button id="btn-cruise-strike" type="button" class="btn-secondary">CRUISE STRIKE</button>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ROLE SWITCH MODAL -->
+      <div id="role-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2>Redeploy — Switch Battlefield Role</h2>
+            <button id="btn-close-role-modal" type="button" class="btn-secondary">Close</button>
+          </div>
+          <div class="role-grid">
+            <button type="button" class="role-card" data-switch-role="ground">
+              <span class="role-tag">Infantry / Engineer</span>
+              <strong>Ground Combat Engineer</strong>
+              <p>Rifle, Stinger, Repair Radar/Tank, Plant Gate Demolition Charge.</p>
+            </button>
+            <button type="button" class="role-card" data-switch-role="radar">
+              <span class="role-tag">Air Defense</span>
+              <strong>Radar &amp; SAM Commander</strong>
+              <p>Operate radar sweep, fire SAM interceptors, Recon Drone &amp; Cruise Strike.</p>
+            </button>
+            <button type="button" class="role-card" data-switch-role="tank">
+              <span class="role-tag">Armor</span>
+              <strong>Main Battle Tank</strong>
+              <p>120mm HE cannon and close-range Border Gate breaching.</p>
+            </button>
+            <button type="button" class="role-card" data-switch-role="mlrs">
+              <span class="role-tag">Artillery</span>
+              <strong>MLRS Rocket Truck</strong>
+              <p>Long-range 4-rocket salvoes against Radar Stations &amp; armor.</p>
+            </button>
+            <button type="button" class="role-card" data-switch-role="jet">
+              <span class="role-tag">Air Wing</span>
+              <strong>Strike Fighter Jet</strong>
+              <p>Air-to-air missiles, bunker bombs, and IR flare countermeasures.</p>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ARMORY & ENGINEERING STORE MODAL -->
+      <div id="armory-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2>Armory &amp; Engineering Loadouts</h2>
+            <button id="btn-close-armory" type="button" class="btn-secondary">Close</button>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px">
+            <span id="armory-credits-label" style="font-family: var(--font-mono); font-size: 0.85rem; color: var(--amber-accent)">
+              Supply Credits: 450
+            </span>
+            <button id="btn-sandbox-unlock" type="button" class="btn-secondary">
+              Enable Free Sandbox Unlock
+            </button>
+          </div>
+          <div id="armory-items-grid" class="armory-grid"></div>
+        </div>
+      </div>
+
+      <!-- VICTORY / DEFEAT SUMMARY MODAL -->
+      <div id="victory-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="victory-title">VICTORY</h2>
+          </div>
+          <p id="victory-reason" style="margin: 0; font-size: 0.92rem; color: var(--text-main)"></p>
+          <p id="victory-stats" style="margin: 0; font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted)"></p>
+          <div>
+            <button id="btn-play-again" type="button" class="btn-primary">RETURN TO DEPLOYMENT</button>
+          </div>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
