@@ -85,7 +85,9 @@ export class HudController {
 
   private lobbyOverlay = document.getElementById('lobby-overlay')!;
   private lobbyNetStatus = document.getElementById('lobby-net-status')!;
+  private roomCodeInput = document.getElementById('room-code-input') as HTMLInputElement;
   private hudLayer = document.getElementById('hud-layer')!;
+  private hudNetTelemetry = document.getElementById('hud-net-telemetry')!;
 
   private blueHqFill = document.getElementById('blue-hq-fill')!;
   private blueHqHp = document.getElementById('blue-hq-hp')!;
@@ -94,6 +96,8 @@ export class HudController {
 
   private phaseLabel = document.getElementById('phase-label')!;
   private matchClock = document.getElementById('match-clock')!;
+  private lastSyncedStarted = false;
+  private lastSyncedRole: RoleType = 'ground';
 
   private minimapCanvas = document.getElementById('minimap-canvas') as HTMLCanvasElement;
   private minimapCtx: CanvasRenderingContext2D | null;
@@ -152,16 +156,54 @@ export class HudController {
 
   private bindLobby(): void {
     const mode5 = document.getElementById('mode-5v5')!;
+    const mode20 = document.getElementById('mode-20v20')!;
     const mode50 = document.getElementById('mode-50v50')!;
+
+    const syncLobbyRoomPreview = () => {
+      if (this.sim.net.isConnected() && !this.sim.match.started) {
+        this.sim.net.joinRoom(
+          this.selectedMode,
+          this.selectedRole,
+          false,
+          this.roomCodeInput?.value ?? '',
+        );
+      }
+    };
 
     const setMode = (mode: BattleMode) => {
       this.selectedMode = mode;
       mode5.classList.toggle('active', mode === '5v5');
+      mode20.classList.toggle('active', mode === '20v20');
       mode50.classList.toggle('active', mode === '50v50');
+      syncLobbyRoomPreview();
     };
 
     mode5.addEventListener('click', () => setMode('5v5'));
+    mode20.addEventListener('click', () => setMode('20v20'));
     mode50.addEventListener('click', () => setMode('50v50'));
+
+    document.getElementById('btn-auto-room')?.addEventListener('click', () => {
+      if (this.roomCodeInput) {
+        this.roomCodeInput.value = '';
+      }
+      syncLobbyRoomPreview();
+    });
+
+    document.getElementById('btn-random-room')?.addEventListener('click', () => {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = 'FX-';
+      for (let i = 0; i < 4; i++) {
+        code += chars[Math.floor(Math.random() * chars.length)];
+      }
+      if (this.roomCodeInput) {
+        this.roomCodeInput.value = code;
+      }
+      syncLobbyRoomPreview();
+    });
+
+    this.roomCodeInput?.addEventListener('change', () => {
+      syncLobbyRoomPreview();
+    });
 
     const roleIds: Array<[string, RoleType]> = [
       ['select-role-ground', 'ground'],
@@ -188,7 +230,8 @@ export class HudController {
 
     document.getElementById('btn-deploy')?.addEventListener('click', () => {
       this.sim.sound.unlock();
-      this.sim.setupMatch(this.selectedMode, this.selectedRole, true);
+      const roomCode = this.roomCodeInput?.value.trim() ?? '';
+      this.sim.setupMatch(this.selectedMode, this.selectedRole, true, roomCode);
       this.victoryModal.classList.add('hidden');
       this.syncVisibility();
     });
@@ -244,8 +287,8 @@ export class HudController {
     });
 
     this.sandboxUnlockBtn.addEventListener('click', () => {
-      this.sim.armory.sandboxUnlocked = !this.sim.armory.sandboxUnlocked;
-      this.sandboxUnlockBtn.textContent = this.sim.armory.sandboxUnlocked
+      const enabled = this.sim.toggleArmorySandbox();
+      this.sandboxUnlockBtn.textContent = enabled
         ? 'Sandbox All-Unlocked: ON'
         : 'Enable Free Sandbox Unlock';
       this.renderArmoryItems();
@@ -253,7 +296,8 @@ export class HudController {
 
     document.getElementById('btn-play-again')?.addEventListener('click', () => {
       this.victoryModal.classList.add('hidden');
-      this.sim.setupMatch(this.selectedMode, this.sim.match.playerRole, false);
+      const roomCode = this.roomCodeInput?.value.trim() ?? '';
+      this.sim.setupMatch(this.selectedMode, this.sim.match.playerRole, false, roomCode);
       this.syncVisibility();
     });
   }
@@ -265,6 +309,9 @@ export class HudController {
 
   private renderArmoryItems(): void {
     this.armoryCreditsLabel.textContent = `Supply Credits: ${this.sim.resources.credits}`;
+    this.sandboxUnlockBtn.textContent = this.sim.armory.sandboxUnlocked
+      ? 'Sandbox All-Unlocked: ON'
+      : 'Enable Free Sandbox Unlock';
     this.armoryItemsGrid.innerHTML = '';
 
     for (const item of ARMORY_CATALOG) {
@@ -304,24 +351,16 @@ export class HudController {
       }
 
       btn.addEventListener('click', () => {
-        if (!unlocked) {
-          if (this.sim.resources.credits < item.cost) {
-            btn.textContent = `Need ${item.cost} CR (or toggle Sandbox)`;
-            return;
-          }
-          this.sim.resources.credits -= item.cost;
-          if (item.kind === 'tool') this.sim.armory.unlockedTools.push(item.id as ToolId);
-          if (item.kind === 'theme') this.sim.armory.unlockedThemes.push(item.id as HudThemeId);
-          if (item.kind === 'camo') this.sim.armory.unlockedCamos.push(item.id as CamoId);
+        const ok = this.sim.unlockOrEquipArmoryItem(item.kind, item.id);
+        if (!ok) {
+          btn.textContent = `Need ${item.cost} CR (or toggle Sandbox)`;
+          return;
         }
-
-        if (item.kind === 'tool') this.sim.armory.equippedTool = item.id as ToolId;
-        if (item.kind === 'theme') this.sim.armory.equippedHudTheme = item.id as HudThemeId;
         if (item.kind === 'camo') {
-          this.sim.armory.equippedCamo = item.id as CamoId;
           this.onCamoChanged(item.id as CamoId);
         }
         this.renderArmoryItems();
+        this.syncVisibility();
       });
 
       card.append(header, btn);
@@ -332,6 +371,9 @@ export class HudController {
   syncVisibility(): void {
     const started = this.sim.match.started;
     const role = this.sim.match.playerRole;
+    this.lastSyncedStarted = started;
+    this.lastSyncedRole = role;
+
     this.lobbyOverlay.classList.toggle('hidden', started);
     this.hudLayer.classList.toggle('hidden', !started);
 
@@ -374,11 +416,29 @@ export class HudController {
   }
 
   update(): void {
-    const peerCount = this.sim.net.getPeerCount();
+    if (
+      this.sim.match.started !== this.lastSyncedStarted ||
+      this.sim.match.playerRole !== this.lastSyncedRole
+    ) {
+      this.syncVisibility();
+    }
+
+    const room = this.sim.net.getRoomTelemetry();
     const pTeam = this.sim.match.playerTeam;
-    this.lobbyNetStatus.textContent = this.sim.net.isConnected()
-      ? `Live Room: ${peerCount} Connected (${this.sim.net.getCallsign()} • ${pTeam.toUpperCase()})`
-      : 'Offline / AI Squad Ready (WS Auto-Sync)';
+    const rtt = this.sim.net.getRttMs();
+
+    if (this.sim.net.isAuthoritative() && room) {
+      const rttLabel = rtt > 0 ? `${rtt}ms` : '<5ms';
+      this.lobbyNetStatus.textContent = `${room.roomId} • ${room.tickRateHz}Hz Auth • ${room.humanPlayers}/${room.maxPlayers} Players (+${room.aiUnits} AI) • ${this.sim.net.getCallsign()} (${pTeam.toUpperCase()}) • ${rttLabel}`;
+      if (this.hudNetTelemetry) {
+        this.hudNetTelemetry.textContent = `${room.roomId} • ${room.tickRateHz}Hz • ${rttLabel} • Vis ${room.replicatedUnits}/${room.totalUnits}`;
+      }
+    } else {
+      this.lobbyNetStatus.textContent = 'Offline Local Sim Ready (Authoritative WS Reconnecting...)';
+      if (this.hudNetTelemetry) {
+        this.hudNetTelemetry.textContent = 'LOCAL SIM';
+      }
+    }
 
     if (!this.sim.match.started) return;
 

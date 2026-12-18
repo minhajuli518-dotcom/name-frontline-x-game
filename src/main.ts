@@ -47,31 +47,13 @@ function bootstrap(): void {
       onCycleWeapon: (slot) => sim.setGroundWeapon(slot),
       onToggleCamera: () => sim.toggleCameraMode(),
       onQuickRepair: () => {
-        if (sim.match.playerRole === 'ground' && sim.armory.equippedTool === 'repair_drone') {
-          if (sim.resources.droneActiveTimer <= 0) {
-            sim.resources.droneActiveTimer = 25;
-            sound.playRadarPing();
-            sim.pushComms(
-              net.getCallsign(),
-              'ground',
-              'Autonomous Repair Drone deployed!',
-              'alert',
-              0,
-            );
-          }
-        }
+        sim.triggerQuickRepairDrone();
       },
       onQuickBreach: () => {
-        const player = sim.getPlayerUnit();
-        if (player && sim.match.playerRole === 'ground') {
-          sim.tryPlantBreachCharge(player);
-        }
+        sim.triggerQuickBreach();
       },
       onQuickFlare: () => {
-        const player = sim.getPlayerUnit();
-        if (player && sim.match.playerRole === 'ground' && sim.armory.equippedTool === 'decoy_jammer') {
-          sim.triggerDecoyJammer(player);
-        }
+        sim.triggerQuickDecoy();
       },
     },
   });

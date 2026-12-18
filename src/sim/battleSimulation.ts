@@ -1,25 +1,44 @@
 import { SoundEngine } from '../audio/soundEngine.ts';
 import { MultiplayerClient } from '../net/multiplayerClient.ts';
+import type {
+  ServerWorldSnapshotMessage,
+  WireUnitSnapshot,
+} from '../net/protocol.ts';
+import {
+  applyBorderAndBounds,
+  clamp,
+  dist2D,
+  dist3D,
+  lerpAngle,
+  stepUnitKinematics,
+} from './sharedPhysics.ts';
 import {
   ARENA_HALF_D,
   ARENA_HALF_W,
+  ARMORY_ITEM_COSTS,
   BLUE_HQ_Z,
   BLUE_RADAR_Z,
   BORDER_Z,
+  MATCH_DURATION_BY_MODE,
+  MAX_HP_BY_ROLE,
+  MODE_QUOTAS,
   PROXIMITY_VOICE_RANGE,
   RED_HQ_Z,
   RED_RADAR_Z,
   SECTOR_X,
   SECTORS,
+  sectorFromX,
   type ArmoryState,
   type BattleMode,
   type BorderGate,
+  type CamoId,
   type CameraMode,
   type CommsMessage,
   type ControlInput,
   type DecoyBlip,
   type ExplosionEffect,
   type GroundWeapon,
+  type HudThemeId,
   type MainHQ,
   type MatchState,
   type PlayerResources,
@@ -31,54 +50,11 @@ import {
   type SectorId,
   type SupplyCrate,
   type Team,
+  type ToolId,
   type UnitEntity,
 } from '../types.ts';
 
-interface RoleQuotas {
-  radar: number;
-  jet: number;
-  tank: number;
-  mlrs: number;
-  ground: number;
-}
-
-const MODE_QUOTAS: Record<BattleMode, RoleQuotas> = {
-  '5v5': { radar: 1, jet: 1, tank: 1, mlrs: 1, ground: 1 },
-  '50v50': { radar: 2, jet: 8, tank: 8, mlrs: 4, ground: 28 },
-};
-
-const MAX_HP_BY_ROLE: Record<RoleType, number> = {
-  ground: 140,
-  tank: 620,
-  mlrs: 440,
-  jet: 320,
-  radar: 1000,
-};
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function dist2D(ax: number, az: number, bx: number, bz: number): number {
-  return Math.hypot(bx - ax, bz - az);
-}
-
-function dist3D(
-  ax: number,
-  ay: number,
-  az: number,
-  bx: number,
-  by: number,
-  bz: number,
-): number {
-  return Math.hypot(bx - ax, by - ay, bz - az);
-}
-
-export function sectorFromX(x: number): SectorId {
-  if (x < -58) return 'alpha';
-  if (x > 58) return 'charlie';
-  return 'bravo';
-}
+export { sectorFromX };
 
 export class BattleSimulation {
   readonly sound: SoundEngine;
@@ -106,6 +82,12 @@ export class BattleSimulation {
   private gateWarnCooldown = 0;
   private radarAlertCooldown = 0;
   private droneWeldCooldown = 0;
+
+  // Authoritative client prediction & entity interpolation state
+  private interpTargets = new Map<string, WireUnitSnapshot>();
+  private pendingDeployUntilMs = 0;
+  private pendingRoleUntilMs = 0;
+  private lastRadarStatusNote = '';
 
   constructor(sound: SoundEngine, net: MultiplayerClient) {
     this.sound = sound;
@@ -149,7 +131,7 @@ export class BattleSimulation {
       ended: false,
       winner: null,
       winReason: '',
-      timeRemaining: mode === '5v5' ? 600 : 1080,
+      timeRemaining: MATCH_DURATION_BY_MODE[mode],
       phase: 1,
       blueScore: 0,
       redScore: 0,
@@ -165,27 +147,7 @@ export class BattleSimulation {
     };
   }
 
-  setupMatch(mode: BattleMode, role: RoleType, started: boolean): void {
-    const pTeam = this.net.getAssignedTeam();
-    this.match = this.createInitialMatchState(mode, role);
-    this.match.playerTeam = pTeam;
-    this.match.started = started;
-    this.units = [];
-    this.projectiles = [];
-    this.explosions = [];
-    this.pings = [];
-    this.decoys = [];
-    this.comms = [];
-    this.repairBeam = null;
-
-    this.resources.scrapParts = 160;
-    this.resources.kills = 0;
-    this.resources.repairsDone = 0;
-    this.resources.breachesDone = 0;
-    this.resources.droneActiveTimer = 0;
-    this.resources.decoyActiveTimer = 0;
-    this.resources.decoyCooldown = 0;
-
+  private initStaticWorldStructures(): void {
     this.hqs = {
       blue: { team: 'blue', x: 0, z: BLUE_HQ_Z, hp: 4500, maxHp: 4500 },
       red: { team: 'red', x: 0, z: RED_HQ_Z, hp: 4500, maxHp: 4500 },
@@ -240,7 +202,55 @@ export class BattleSimulation {
         respawnTimer: 0,
       });
     });
+  }
 
+  setupMatch(
+    mode: BattleMode,
+    role: RoleType,
+    started: boolean,
+    roomCode?: string,
+  ): void {
+    const pTeam = this.net.getAssignedTeam();
+    const prevCam = this.match?.cameraMode ?? 'third';
+    this.match = this.createInitialMatchState(mode, role);
+    this.match.cameraMode = prevCam;
+    this.match.playerTeam = pTeam;
+    this.match.started = started;
+
+    this.explosions = [];
+    this.repairBeam = null;
+    this.interpTargets.clear();
+
+    if (this.net.isConnected()) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.pendingDeployUntilMs = started ? now + 1200 : 0;
+      this.pendingRoleUntilMs = now + 900;
+      if (this.radars.length === 0 || !started) {
+        this.initStaticWorldStructures();
+      }
+      if (!started) {
+        this.comms = [];
+      }
+      this.net.joinRoom(mode, role, started, roomCode);
+      return;
+    }
+
+    // Offline single-player simulation fallback
+    this.units = [];
+    this.projectiles = [];
+    this.pings = [];
+    this.decoys = [];
+    this.comms = [];
+
+    this.resources.scrapParts = 160;
+    this.resources.kills = 0;
+    this.resources.repairsDone = 0;
+    this.resources.breachesDone = 0;
+    this.resources.droneActiveTimer = 0;
+    this.resources.decoyActiveTimer = 0;
+    this.resources.decoyCooldown = 0;
+
+    this.initStaticWorldStructures();
     this.spawnTeamRoster('blue', mode, pTeam === 'blue' ? role : null);
     this.spawnTeamRoster('red', mode, pTeam === 'red' ? role : null);
 
@@ -256,7 +266,11 @@ export class BattleSimulation {
     }
   }
 
-  private spawnTeamRoster(team: Team, mode: BattleMode, playerRole: RoleType | null): void {
+  private spawnTeamRoster(
+    team: Team,
+    mode: BattleMode,
+    playerRole: RoleType | null,
+  ): void {
     const quotas = { ...MODE_QUOTAS[mode] };
     if (playerRole) {
       quotas[playerRole] = Math.max(0, quotas[playerRole] - 1);
@@ -333,6 +347,7 @@ export class BattleSimulation {
       role,
       isPlayer,
       isRemotePeer: false,
+      ownerPlayerId: isPlayer ? this.net.getLocalId() : null,
       callsign,
       x,
       y,
@@ -368,8 +383,15 @@ export class BattleSimulation {
     const oldRole = this.match.playerRole;
     if (oldRole === newRole) return;
     this.match.playerRole = newRole;
-    const pTeam = this.match.playerTeam;
 
+    if (this.net.isAuthoritative()) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.pendingRoleUntilMs = now + 900;
+      this.net.sendSwitchRole(newRole);
+      return;
+    }
+
+    const pTeam = this.match.playerTeam;
     const existing = this.getPlayerUnit();
     const spawn = this.createUnit(pTeam, newRole, true, newRole === 'radar' ? 0 : 1, 1);
     if (existing) {
@@ -378,12 +400,17 @@ export class BattleSimulation {
       this.units.unshift(spawn);
     }
 
-    // Rebalance one friendly AI slot between oldRole and newRole so roster counts remain faithful
     const aiFromNew = this.units.find(
       (u) => !u.isPlayer && !u.isRemotePeer && u.team === pTeam && u.role === newRole,
     );
     if (aiFromNew) {
-      const replacement = this.createUnit(pTeam, oldRole, false, aiFromNew.spawnSlot, this.idCounter);
+      const replacement = this.createUnit(
+        pTeam,
+        oldRole,
+        false,
+        aiFromNew.spawnSlot,
+        this.idCounter,
+      );
       Object.assign(aiFromNew, replacement);
     }
 
@@ -420,20 +447,121 @@ export class BattleSimulation {
     return this.match.cameraMode;
   }
 
+  // --- ARMORY & QUICK ACTIONS (AUTHORITATIVE + OFFLINE) ---
+
+  unlockOrEquipArmoryItem(
+    kind: 'tool' | 'theme' | 'camo',
+    itemId: ToolId | HudThemeId | CamoId,
+  ): boolean {
+    const cost = ARMORY_ITEM_COSTS[itemId] ?? 0;
+    const unlocked =
+      this.armory.sandboxUnlocked ||
+      cost === 0 ||
+      (kind === 'tool' && this.armory.unlockedTools.includes(itemId as ToolId)) ||
+      (kind === 'theme' && this.armory.unlockedThemes.includes(itemId as HudThemeId)) ||
+      (kind === 'camo' && this.armory.unlockedCamos.includes(itemId as CamoId));
+
+    if (!unlocked) {
+      if (this.resources.credits < cost) {
+        return false;
+      }
+      this.resources.credits -= cost;
+      if (kind === 'tool') this.armory.unlockedTools.push(itemId as ToolId);
+      if (kind === 'theme') this.armory.unlockedThemes.push(itemId as HudThemeId);
+      if (kind === 'camo') this.armory.unlockedCamos.push(itemId as CamoId);
+    }
+
+    if (kind === 'tool') this.armory.equippedTool = itemId as ToolId;
+    if (kind === 'theme') this.armory.equippedHudTheme = itemId as HudThemeId;
+    if (kind === 'camo') this.armory.equippedCamo = itemId as CamoId;
+
+    if (this.net.isAuthoritative()) {
+      this.net.sendArmoryAction({
+        action: 'unlock_or_equip',
+        kind,
+        itemId,
+      });
+    }
+    return true;
+  }
+
+  toggleArmorySandbox(): boolean {
+    this.armory.sandboxUnlocked = !this.armory.sandboxUnlocked;
+    if (this.net.isAuthoritative()) {
+      this.net.sendArmoryAction({
+        action: 'toggle_sandbox',
+        enabled: this.armory.sandboxUnlocked,
+      });
+    }
+    return this.armory.sandboxUnlocked;
+  }
+
+  triggerQuickRepairDrone(): void {
+    if (this.match.playerRole !== 'ground' || this.armory.equippedTool !== 'repair_drone') {
+      return;
+    }
+    if (this.net.isAuthoritative()) {
+      this.net.sendQuickAction('deploy_drone');
+      return;
+    }
+    if (this.resources.droneActiveTimer <= 0) {
+      this.resources.droneActiveTimer = 25;
+      this.sound.playRadarPing();
+      this.pushComms(
+        this.net.getCallsign(),
+        'ground',
+        'Autonomous Repair Drone deployed!',
+        'alert',
+        0,
+      );
+    }
+  }
+
+  triggerQuickBreach(): void {
+    if (this.match.playerRole !== 'ground') return;
+    if (this.net.isAuthoritative()) {
+      this.net.sendQuickAction('plant_breach');
+      return;
+    }
+    const player = this.getPlayerUnit();
+    if (player) {
+      this.tryPlantBreachCharge(player);
+    }
+  }
+
+  triggerQuickDecoy(): void {
+    if (this.match.playerRole !== 'ground' || this.armory.equippedTool !== 'decoy_jammer') {
+      return;
+    }
+    if (this.net.isAuthoritative()) {
+      this.net.sendQuickAction('trigger_decoy');
+      return;
+    }
+    const player = this.getPlayerUnit();
+    if (player) {
+      this.triggerDecoyJammer(player);
+    }
+  }
+
+  getLastRadarStatusNote(): string {
+    return this.lastRadarStatusNote;
+  }
+
+  // --- MAIN FRAME LOOP ---
+
   step(dt: number, input: ControlInput): void {
-    const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+    const clampedDt = clamp(dt, 0.001, 0.05);
     this.timeNow += clampedDt;
+
+    if (this.net.isAuthoritative()) {
+      this.stepAuthoritative(clampedDt, input);
+      return;
+    }
+
+    // Offline local simulation fallback
     this.gateWarnCooldown = Math.max(0, this.gateWarnCooldown - clampedDt);
     this.radarAlertCooldown = Math.max(0, this.radarAlertCooldown - clampedDt);
     this.droneWeldCooldown = Math.max(0, this.droneWeldCooldown - clampedDt);
-
-    this.syncRemotePeers();
-    this.drainNetworkEvents();
-
-    if (this.net.isConnected() && this.net.getAssignedTeam() !== this.match.playerTeam) {
-      this.setupMatch(this.match.mode, this.match.playerRole, this.match.started);
-      return;
-    }
 
     if (!this.match.started || this.match.ended) {
       return;
@@ -454,13 +582,10 @@ export class BattleSimulation {
       }
     }
 
-    // Passive scrap trickle at friendly HQ/depots + crate pickups
     this.updateCrates(clampedDt);
 
-    // Update all units (player + AI)
     const player = this.getPlayerUnit();
     for (const unit of this.units) {
-      if (unit.isRemotePeer) continue;
       unit.fireCooldown = Math.max(0, unit.fireCooldown - clampedDt);
       unit.secondaryCooldown = Math.max(0, unit.secondaryCooldown - clampedDt);
       unit.flareCooldown = Math.max(0, unit.flareCooldown - clampedDt);
@@ -485,8 +610,12 @@ export class BattleSimulation {
       }
     }
 
-    // Autonomous Repair Drone passive welding
-    if (this.resources.droneActiveTimer > 0 && player && player.alive && player.role === 'ground') {
+    if (
+      this.resources.droneActiveTimer > 0 &&
+      player &&
+      player.alive &&
+      player.role === 'ground'
+    ) {
       if (this.droneWeldCooldown <= 0) {
         const repaired = this.tryRepairNearestFriendly(player, 24, 24, true);
         if (repaired) {
@@ -501,110 +630,328 @@ export class BattleSimulation {
     this.updateAmbientComms(clampedDt);
     this.evaluateMatchPhaseAndWin();
 
-    if (player && player.alive) {
+    this.match.playerLockWarning = player && player.alive ? player.lockedBySam : 0;
+  }
+
+  private stepAuthoritative(clampedDt: number, input: ControlInput): void {
+    const snap = this.net.consumeLatestSnapshot();
+    if (snap) {
+      this.applyAuthoritativeSnapshot(snap);
+    } else {
+      this.match.playerTeam = this.net.getAssignedTeam();
+    }
+
+    // Drain server action responses (e.g., SAM/Cruise cooldown or offline radar feedback)
+    for (const res of this.net.drainActionResults()) {
+      this.lastRadarStatusNote = res.reason;
+    }
+
+    // Drain authoritative combat SFX, explosions, and radio/proximity comms
+    for (const ev of this.net.drainCombatEvents()) {
+      if (ev.kind === 'explosion') {
+        this.spawnExplosion(ev.x, ev.y, ev.z, ev.radius, ev.color, ev.ttl, ev.id);
+        if (ev.soundGain !== undefined) {
+          this.sound.playExplosion(ev.soundGain);
+        }
+        if (ev.breachAlarm) {
+          this.sound.playBreachAlarm();
+        }
+      } else if (ev.kind === 'weapon_sfx') {
+        this.playCombatSfx(ev.sfx);
+      } else if (ev.kind === 'comms') {
+        this.comms.unshift({
+          ...ev.msg,
+          timestamp: this.timeNow,
+        });
+        if (this.comms.length > 6) {
+          this.comms.length = 6;
+        }
+      }
+    }
+
+    if (this.repairBeam) {
+      this.repairBeam.ttl -= clampedDt;
+      if (this.repairBeam.ttl <= 0) {
+        this.repairBeam = null;
+      }
+    }
+
+    this.updateExplosions(clampedDt);
+
+    if (!this.match.started || this.match.ended) {
+      return;
+    }
+
+    this.match.timeRemaining = Math.max(0, this.match.timeRemaining - clampedDt);
+    this.match.samCooldown = Math.max(0, this.match.samCooldown - clampedDt);
+    this.match.cruiseCooldown = Math.max(0, this.match.cruiseCooldown - clampedDt);
+    this.match.reconDroneTimer = Math.max(0, this.match.reconDroneTimer - clampedDt);
+    this.resources.droneActiveTimer = Math.max(0, this.resources.droneActiveTimer - clampedDt);
+
+    // Send input command intent (never raw x/y/z/hp!)
+    this.net.sendInputCommand(input, clampedDt, this.match.groundWeapon);
+
+    // 1. Local 60fps prediction on player's own combat unit
+    const player = this.getPlayerUnit();
+    if (player && player.alive && player.role !== 'radar') {
+      stepUnitKinematics(player, clampedDt, input, this.gates);
       this.match.playerLockWarning = player.lockedBySam;
-      this.net.sendState({
-        role: player.role,
-        x: player.x,
-        y: player.y,
-        z: player.z,
-        yaw: player.yaw,
-        pitch: player.pitch,
-        hp: player.hp,
-      });
     } else {
       this.match.playerLockWarning = 0;
     }
+
+    // 2. Smooth 60fps entity interpolation for all server-replicated units
+    const blend = Math.min(1, clampedDt * 15);
+    for (const unit of this.units) {
+      if (unit.isPlayer) continue;
+      const target = this.interpTargets.get(unit.id);
+      if (!target) continue;
+      const dist = Math.hypot(target.x - unit.x, target.z - unit.z);
+      if (dist > 36) {
+        unit.x = target.x;
+        unit.y = target.y;
+        unit.z = target.z;
+        unit.yaw = target.yaw;
+        unit.pitch = target.pitch;
+        unit.roll = target.roll;
+        unit.turretYaw = target.turretYaw;
+      } else {
+        unit.x += (target.x - unit.x) * blend;
+        unit.y += (target.y - unit.y) * blend;
+        unit.z += (target.z - unit.z) * blend;
+        unit.yaw = lerpAngle(unit.yaw, target.yaw, blend);
+        unit.pitch += (target.pitch - unit.pitch) * blend;
+        unit.roll += (target.roll - unit.roll) * blend;
+        unit.turretYaw = lerpAngle(unit.turretYaw, target.turretYaw, blend);
+      }
+      unit.speed = target.speed;
+      unit.sector = target.sector;
+    }
+
+    // 3. Visual projectile flight extrapolation between 20Hz server ticks
+    for (const p of this.projectiles) {
+      p.ttl -= clampedDt;
+      if (p.gravity > 0 && !p.targetId) {
+        p.vy -= p.gravity * clampedDt;
+      }
+      p.x += p.vx * clampedDt;
+      p.y += p.vy * clampedDt;
+      p.z += p.vz * clampedDt;
+    }
+    this.projectiles = this.projectiles.filter((p) => p.ttl > 0 && p.y > 0.15);
   }
 
-  private syncRemotePeers(): void {
-    const remotePeers = this.net.getRemotePeers();
-    const seen = new Set<string>();
-    for (const peer of remotePeers) {
-      const id = `peer-${peer.id}`;
-      seen.add(id);
-      let existing = this.units.find((u) => u.id === id);
+  private applyAuthoritativeSnapshot(snap: ServerWorldSnapshotMessage): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    this.match.mode = snap.match.mode;
+    if (snap.match.started) {
+      this.pendingDeployUntilMs = 0;
+      this.match.started = true;
+    } else if (now >= this.pendingDeployUntilMs) {
+      this.match.started = false;
+    }
+
+    this.match.ended = snap.match.ended;
+    this.match.winner = snap.match.winner;
+    this.match.winReason = snap.match.winReason;
+    this.match.timeRemaining = snap.match.timeRemaining;
+    this.match.phase = snap.match.phase;
+    this.match.blueScore = snap.match.blueScore;
+    this.match.redScore = snap.match.redScore;
+    this.match.reconDroneTimer = snap.match.reconDroneTimer;
+    this.match.reconSector = snap.match.reconSector;
+    this.match.samCooldown = snap.match.samCooldown;
+    this.match.cruiseCooldown = snap.match.cruiseCooldown;
+    this.match.playerTeam = snap.playerTeam;
+    if (now >= this.pendingRoleUntilMs || snap.playerRole === this.match.playerRole) {
+      this.match.playerRole = snap.playerRole;
+    }
+
+    this.resources = { ...snap.resources };
+    this.armory = {
+      ...snap.armory,
+      unlockedTools: [...snap.armory.unlockedTools],
+      unlockedThemes: [...snap.armory.unlockedThemes],
+      unlockedCamos: [...snap.armory.unlockedCamos],
+    };
+
+    this.hqs = {
+      blue: { ...snap.hqs.blue },
+      red: { ...snap.hqs.red },
+    };
+    this.radars = snap.radars.map((r) => ({ ...r }));
+    this.gates = snap.gates.map((g) => ({ ...g }));
+    this.crates = snap.crates.map((c) => ({ ...c }));
+    this.pings = snap.pings.map((p) => ({ ...p }));
+    this.decoys = snap.decoys.map((d) => ({ ...d }));
+    if (snap.repairBeam) {
+      this.repairBeam = { ...snap.repairBeam };
+    }
+
+    // Reconcile units against interest-filtered & fog-of-war-filtered server snapshot
+    const existingById = new Map<string, UnitEntity>();
+    for (const u of this.units) {
+      existingById.set(u.id, u);
+    }
+
+    const activeIds = new Set<string>();
+    const nextUnits: UnitEntity[] = [];
+
+    for (const wu of snap.units) {
+      activeIds.add(wu.id);
+      const isLocal = wu.id === snap.playerUnitId;
+      const isRemoteHuman = !isLocal && wu.ownerPlayerId !== null;
+      const existing = existingById.get(wu.id);
+
       if (!existing) {
-        existing = {
-          id,
-          team: peer.team,
-          role: peer.role,
-          isPlayer: false,
-          isRemotePeer: true,
-          callsign: peer.callsign,
-          x: peer.x,
-          y: peer.y,
-          z: peer.z,
+        const created: UnitEntity = {
+          id: wu.id,
+          team: wu.team,
+          role: wu.role,
+          isPlayer: isLocal,
+          isRemotePeer: isRemoteHuman,
+          ownerPlayerId: wu.ownerPlayerId,
+          callsign: wu.callsign,
+          x: wu.x,
+          y: wu.y,
+          z: wu.z,
           vx: 0,
           vy: 0,
           vz: 0,
-          yaw: peer.yaw,
-          pitch: peer.pitch,
-          roll: 0,
-          turretYaw: peer.yaw,
-          hp: peer.hp,
-          maxHp: MAX_HP_BY_ROLE[peer.role],
-          disabledTimer: 0,
+          yaw: wu.yaw,
+          pitch: wu.pitch,
+          roll: wu.roll,
+          turretYaw: wu.turretYaw,
+          hp: wu.hp,
+          maxHp: wu.maxHp,
+          disabledTimer: wu.disabledTimer,
           targetId: null,
           fireCooldown: 0,
           secondaryCooldown: 0,
           flareCooldown: 0,
-          lockedBySam: 0,
-          respawnTimer: 0,
-          sector: sectorFromX(peer.x),
+          lockedBySam: wu.lockedBySam,
+          respawnTimer: wu.respawnTimer,
+          sector: wu.sector,
           spawnSlot: 0,
-          speed: 0,
-          alive: peer.hp > 0,
+          speed: wu.speed,
+          alive: wu.alive,
         };
-        this.units.push(existing);
-      } else {
-        existing.team = peer.team;
-        existing.role = peer.role;
-        existing.x = peer.x;
-        existing.y = peer.y;
-        existing.z = peer.z;
-        existing.yaw = peer.yaw;
-        existing.pitch = peer.pitch;
-        existing.turretYaw = peer.yaw;
-        existing.hp = peer.hp;
-        existing.alive = peer.hp > 0;
-        existing.sector = sectorFromX(peer.x);
-      }
-    }
-
-    this.units = this.units.filter((u) => !u.isRemotePeer || seen.has(u.id));
-  }
-
-  private drainNetworkEvents(): void {
-    const events = this.net.drainEvents();
-    for (const ev of events) {
-      const p = ev.payload ?? {};
-      if (ev.type === 'radar_ping') {
-        const x = typeof p.x === 'number' ? p.x : 0;
-        const z = typeof p.z === 'number' ? p.z : 0;
-        const label = typeof p.label === 'string' ? p.label : 'ALLY PING';
-        this.pings.push({
-          id: `ping-${this.idCounter++}`,
-          team: ev.senderTeam ?? this.match.playerTeam,
-          x,
-          z,
-          label,
-          ttl: 12,
-        });
-      } else if (ev.type === 'voice_callout') {
-        const text = typeof p.text === 'string' ? p.text : '';
-        if (text) {
-          this.deliverCommsRespectingRadar(
-            ev.senderCallsign ?? 'ALLY',
-            'ground',
-            text,
-            typeof p.x === 'number' ? p.x : 0,
-            typeof p.z === 'number' ? p.z : 0,
-          );
+        nextUnits.push(created);
+        if (!isLocal) {
+          this.interpTargets.set(wu.id, wu);
         }
+        continue;
+      }
+
+      const roleChanged = existing.role !== wu.role;
+      const respawned = !existing.alive && wu.alive;
+
+      existing.team = wu.team;
+      existing.role = wu.role;
+      existing.isPlayer = isLocal;
+      existing.isRemotePeer = isRemoteHuman;
+      existing.ownerPlayerId = wu.ownerPlayerId;
+      existing.callsign = wu.callsign;
+      existing.hp = wu.hp;
+      existing.maxHp = wu.maxHp;
+      existing.disabledTimer = wu.disabledTimer;
+      existing.lockedBySam = wu.lockedBySam;
+      existing.respawnTimer = wu.respawnTimer;
+      existing.sector = wu.sector;
+      existing.alive = wu.alive;
+
+      if (isLocal) {
+        const horizDrift = Math.hypot(wu.x - existing.x, wu.z - existing.z);
+        const vertDrift = Math.abs(wu.y - existing.y);
+        if (!wu.alive || roleChanged || respawned || horizDrift > 11 || vertDrift > 14) {
+          existing.x = wu.x;
+          existing.y = wu.y;
+          existing.z = wu.z;
+          existing.yaw = wu.yaw;
+          existing.pitch = wu.pitch;
+          existing.roll = wu.roll;
+          existing.turretYaw = wu.turretYaw;
+          existing.speed = wu.speed;
+        } else if (horizDrift > 0.22 || vertDrift > 0.25) {
+          existing.x += (wu.x - existing.x) * 0.3;
+          existing.y += (wu.y - existing.y) * 0.35;
+          existing.z += (wu.z - existing.z) * 0.3;
+        }
+      } else {
+        this.interpTargets.set(wu.id, wu);
+      }
+
+      nextUnits.push(existing);
+    }
+
+    for (const oldId of Array.from(this.interpTargets.keys())) {
+      if (!activeIds.has(oldId)) {
+        this.interpTargets.delete(oldId);
       }
     }
+
+    this.units = nextUnits;
+
+    this.projectiles = snap.projectiles.map((wp) => ({
+      id: wp.id,
+      kind: wp.kind,
+      team: wp.team,
+      ownerId: wp.ownerId,
+      x: wp.x,
+      y: wp.y,
+      z: wp.z,
+      vx: wp.vx,
+      vy: wp.vy,
+      vz: wp.vz,
+      gravity: wp.gravity,
+      targetId: wp.targetId,
+      ttl: wp.ttl,
+      damage: 0,
+      splashRadius: wp.splashRadius,
+    }));
   }
+
+  private playCombatSfx(
+    sfx:
+      | 'rifle'
+      | 'rocket'
+      | 'cannon'
+      | 'sam'
+      | 'radar_ping'
+      | 'weld'
+      | 'static'
+      | 'missile_warn',
+  ): void {
+    switch (sfx) {
+      case 'rifle':
+        this.sound.playRifle();
+        break;
+      case 'rocket':
+        this.sound.playRocket();
+        break;
+      case 'cannon':
+        this.sound.playCannon();
+        break;
+      case 'sam':
+        this.sound.playSamLaunch();
+        break;
+      case 'radar_ping':
+        this.sound.playRadarPing();
+        break;
+      case 'weld':
+        this.sound.playRepairWeld();
+        break;
+      case 'static':
+        this.sound.playRadioStatic();
+        break;
+      case 'missile_warn':
+        this.sound.playMissileWarning();
+        break;
+    }
+  }
+
+  // --- OFFLINE FALLBACK SIMULATION HELPERS ---
 
   private respawnUnit(unit: UnitEntity): void {
     const fresh = this.createUnit(unit.team, unit.role, unit.isPlayer, unit.spawnSlot);
@@ -644,32 +991,11 @@ export class BattleSimulation {
   }
 
   private updatePlayerUnit(unit: UnitEntity, dt: number, input: ControlInput): void {
-    if (unit.role === 'radar') {
-      return;
-    }
+    if (unit.role === 'radar') return;
 
-    unit.yaw += input.aimDeltaYaw;
-    unit.pitch = clamp(unit.pitch + input.aimDeltaPitch, -0.58, 0.62);
+    stepUnitKinematics(unit, dt, input, this.gates);
 
     if (unit.role === 'ground') {
-      const moveSpeed = input.sprint ? 19.5 : 13.5;
-      const sinY = Math.sin(unit.yaw);
-      const cosY = Math.cos(unit.yaw);
-      const rightX = cosY;
-      const rightZ = -sinY;
-
-      const worldX = sinY * input.moveY + rightX * input.moveX;
-      const worldZ = cosY * input.moveY + rightZ * input.moveX;
-      const mag = Math.hypot(worldX, worldZ);
-      if (mag > 0.05) {
-        const nx = unit.x + (worldX / mag) * moveSpeed * dt;
-        const nz = unit.z + (worldZ / mag) * moveSpeed * dt;
-        this.applyBorderAndBounds(unit, nx, nz);
-      }
-      unit.y = 0;
-      unit.turretYaw = unit.yaw;
-      unit.sector = sectorFromX(unit.x);
-
       if (input.firingPrimary && unit.fireCooldown <= 0) {
         if (this.match.groundWeapon === 'rifle') {
           this.fireBullet(unit);
@@ -679,19 +1005,15 @@ export class BattleSimulation {
           this.handlePlayerRepairAction(unit, dt);
         }
       }
-
       if (input.firingSecondary && unit.secondaryCooldown <= 0) {
         this.fireGroundStinger(unit);
       }
-
       if (input.repairPressed) {
         this.handlePlayerRepairAction(unit, dt);
       }
-
       if (input.breachPressed) {
         this.tryPlantBreachCharge(unit);
       }
-
       if (input.flarePressed && this.armory.equippedTool === 'decoy_jammer') {
         this.triggerDecoyJammer(unit);
       }
@@ -699,21 +1021,7 @@ export class BattleSimulation {
     }
 
     if (unit.role === 'tank' || unit.role === 'mlrs') {
-      const disabledFactor = unit.disabledTimer > 0 || unit.hp <= unit.maxHp * 0.25 ? 0.35 : 1;
-      const maxDriveSpeed = (unit.role === 'tank' ? 16 : 18) * disabledFactor;
-      unit.yaw -= input.moveX * 1.45 * dt;
-      unit.turretYaw += input.aimDeltaYaw;
-
-      const sinY = Math.sin(unit.yaw);
-      const cosY = Math.cos(unit.yaw);
-      const nx = unit.x + sinY * input.moveY * maxDriveSpeed * dt;
-      const nz = unit.z + cosY * input.moveY * maxDriveSpeed * dt;
-      this.applyBorderAndBounds(unit, nx, nz);
-      unit.y = 0;
-      unit.sector = sectorFromX(unit.x);
-
       if (unit.disabledTimer > 0) return;
-
       if (input.firingPrimary && unit.fireCooldown <= 0) {
         if (unit.role === 'tank') {
           this.fireTankShell(unit);
@@ -727,20 +1035,6 @@ export class BattleSimulation {
       return;
     }
 
-    // Strike Fighter Jet
-    const targetSpeed = input.moveY > 0.25 ? 58 : input.moveY < -0.25 ? 28 : 42;
-    unit.speed += (targetSpeed - unit.speed) * Math.min(1, dt * 3);
-    unit.yaw -= input.moveX * 1.65 * dt;
-    unit.roll = clamp(-input.moveX * 0.65, -0.75, 0.75);
-    unit.pitch = clamp(unit.pitch + input.moveY * 0.35 * dt, -0.52, 0.52);
-
-    const sinY = Math.sin(unit.yaw);
-    const cosY = Math.cos(unit.yaw);
-    unit.x = clamp(unit.x + sinY * unit.speed * dt, -ARENA_HALF_W + 10, ARENA_HALF_W - 10);
-    unit.z = clamp(unit.z + cosY * unit.speed * dt, -ARENA_HALF_D + 10, ARENA_HALF_D - 10);
-    unit.y = clamp(unit.y + Math.sin(unit.pitch) * unit.speed * dt, 22, 92);
-    unit.sector = sectorFromX(unit.x);
-
     if (input.firingPrimary && unit.fireCooldown <= 0) {
       this.fireJetMissile(unit);
     }
@@ -750,25 +1044,6 @@ export class BattleSimulation {
     if (input.flarePressed && unit.flareCooldown <= 0) {
       this.deployJetFlares(unit);
     }
-  }
-
-  private applyBorderAndBounds(unit: UnitEntity, nx: number, nz: number): void {
-    const clampedX = clamp(nx, -ARENA_HALF_W + 8, ARENA_HALF_W - 8);
-    let clampedZ = clamp(nz, -ARENA_HALF_D + 8, ARENA_HALF_D - 8);
-
-    // Border wall at z = 0 blocks ground/armor units unless passing through a breached gate corridor
-    const crossesBorder = (unit.z < -2.6 && clampedZ >= -2.6) || (unit.z > 2.6 && clampedZ <= 2.6);
-    if (crossesBorder || Math.abs(clampedZ) < 2.8) {
-      const canPass = this.gates.some(
-        (g) => g.breached && Math.abs(clampedX - g.x) < 12.5,
-      );
-      if (!canPass) {
-        clampedZ = unit.z < 0 ? -2.8 : 2.8;
-      }
-    }
-
-    unit.x = clampedX;
-    unit.z = clampedZ;
   }
 
   private updateAIUnit(unit: UnitEntity, dt: number): void {
@@ -781,7 +1056,6 @@ export class BattleSimulation {
     const dir = unit.team === 'blue' ? 1 : -1;
 
     if (unit.role === 'jet') {
-      // AI fighter jets patrol, hunt enemy radars (SEAD), and dogfight
       const enemyJet = this.findNearestUnit(unit.x, unit.z, enemyTeam, 240, 'jet');
       const enemyRadar = this.radars.find((r) => r.team === enemyTeam && r.online);
       const targetX = enemyJet
@@ -803,12 +1077,19 @@ export class BattleSimulation {
       unit.roll = clamp(-yawDiff * 0.6, -0.6, 0.6);
 
       const speed = 38;
-      unit.x = clamp(unit.x + Math.sin(unit.yaw) * speed * dt, -ARENA_HALF_W + 15, ARENA_HALF_W - 15);
-      unit.z = clamp(unit.z + Math.cos(unit.yaw) * speed * dt, -ARENA_HALF_D + 15, ARENA_HALF_D - 15);
+      unit.x = clamp(
+        unit.x + Math.sin(unit.yaw) * speed * dt,
+        -ARENA_HALF_W + 15,
+        ARENA_HALF_W - 15,
+      );
+      unit.z = clamp(
+        unit.z + Math.cos(unit.yaw) * speed * dt,
+        -ARENA_HALF_D + 15,
+        ARENA_HALF_D - 15,
+      );
       unit.y = 44 + Math.sin(this.timeNow + unit.x * 0.02) * 5;
       unit.sector = sectorFromX(unit.x);
 
-      // AI flares if locked by SAM
       if (unit.lockedBySam > 0.3 && unit.flareCooldown <= 0 && Math.random() < 0.45) {
         this.deployJetFlares(unit);
       }
@@ -825,20 +1106,23 @@ export class BattleSimulation {
       return;
     }
 
-    // Ground AI Engineer repair behavior if friendly radar or tank is damaged
     if (unit.role === 'ground') {
       const damagedRadar = this.radars.find(
-        (r) => r.team === unit.team && r.hp < r.maxHp * 0.65 && dist2D(unit.x, unit.z, r.x, r.z) < 75,
+        (r) =>
+          r.team === unit.team &&
+          r.hp < r.maxHp * 0.65 &&
+          dist2D(unit.x, unit.z, r.x, r.z) < 75,
       );
       if (damagedRadar) {
         const d = dist2D(unit.x, unit.z, damagedRadar.x, damagedRadar.z);
         if (d > 10) {
           const ay = Math.atan2(damagedRadar.x - unit.x, damagedRadar.z - unit.z);
           unit.yaw = ay;
-          this.applyBorderAndBounds(
+          applyBorderAndBounds(
             unit,
             unit.x + Math.sin(ay) * 11 * dt,
             unit.z + Math.cos(ay) * 11 * dt,
+            this.gates,
           );
         } else {
           damagedRadar.hp = Math.min(damagedRadar.maxHp, damagedRadar.hp + 26 * dt);
@@ -848,13 +1132,13 @@ export class BattleSimulation {
       }
     }
 
-    // Ground/Tank/MLRS advance toward sector gate or breached lane -> enemy HQ
     const sectorGate = this.gates.find((g) => g.sector === unit.sector) ?? this.gates[1];
     const breachedGate = this.gates.find((g) => g.breached);
     const enemyHQ = this.hqs[enemyTeam];
 
     let goalX = sectorGate.x;
-    let goalZ = sectorGate.z - dir * (unit.role === 'mlrs' ? 88 : unit.role === 'tank' ? 22 : 14);
+    let goalZ =
+      sectorGate.z - dir * (unit.role === 'mlrs' ? 88 : unit.role === 'tank' ? 22 : 14);
 
     if (breachedGate) {
       const pastBorder = unit.team === 'blue' ? unit.z > 4 : unit.z < -4;
@@ -867,7 +1151,12 @@ export class BattleSimulation {
       }
     }
 
-    const nearestEnemy = this.findNearestUnit(unit.x, unit.z, enemyTeam, unit.role === 'mlrs' ? 145 : 75);
+    const nearestEnemy = this.findNearestUnit(
+      unit.x,
+      unit.z,
+      enemyTeam,
+      unit.role === 'mlrs' ? 145 : 75,
+    );
     const distGoal = dist2D(unit.x, unit.z, goalX, goalZ);
     const moveSpeed =
       unit.disabledTimer > 0 || unit.hp <= unit.maxHp * 0.25
@@ -881,16 +1170,16 @@ export class BattleSimulation {
     if (distGoal > 6 && (!nearestEnemy || unit.role === 'ground')) {
       const desiredYaw = Math.atan2(goalX - unit.x, goalZ - unit.z);
       unit.yaw = desiredYaw;
-      this.applyBorderAndBounds(
+      applyBorderAndBounds(
         unit,
         unit.x + Math.sin(desiredYaw) * moveSpeed * dt,
         unit.z + Math.cos(desiredYaw) * moveSpeed * dt,
+        this.gates,
       );
     }
 
     if (unit.disabledTimer > 0) return;
 
-    // Combat targeting
     if (nearestEnemy && unit.fireCooldown <= 0) {
       const aimYaw = Math.atan2(nearestEnemy.x - unit.x, nearestEnemy.z - unit.z);
       unit.turretYaw = aimYaw;
@@ -908,7 +1197,6 @@ export class BattleSimulation {
       return;
     }
 
-    // Attack Border Gate or Enemy HQ when in range
     if (unit.fireCooldown <= 0) {
       if (!sectorGate.breached && dist2D(unit.x, unit.z, sectorGate.x, sectorGate.z) < 95) {
         const aimYaw = Math.atan2(sectorGate.x - unit.x, sectorGate.z - unit.z);
@@ -956,7 +1244,8 @@ export class BattleSimulation {
     if (!station) return;
 
     this.launchSamProjectile(unit.team, station, hostileAir, unit.id);
-    unit.fireCooldown = this.match.mode === '5v5' ? 6.5 : 4.5;
+    unit.fireCooldown =
+      this.match.mode === '5v5' ? 6.5 : this.match.mode === '20v20' ? 5.5 : 4.5;
   }
 
   private findNearestUnit(
@@ -1014,7 +1303,6 @@ export class BattleSimulation {
     unit.secondaryCooldown = 2.4;
     if (this.match.groundWeapon === 'stinger') unit.fireCooldown = 1.6;
     const enemyTeam: Team = unit.team === 'blue' ? 'red' : 'blue';
-    // Lock nearest enemy jet or armored vehicle in front cone
     let bestTarget: UnitEntity | null = null;
     let bestScore = 9999;
     const fx = Math.sin(unit.yaw);
@@ -1178,7 +1466,6 @@ export class BattleSimulation {
   private deployJetFlares(unit: UnitEntity): void {
     unit.flareCooldown = 6.5;
     unit.lockedBySam = 0;
-    // Break lock on homing SAMs targeting this aircraft
     for (const p of this.projectiles) {
       if (p.kind === 'sam' && p.targetId === unit.id) {
         p.targetId = null;
@@ -1228,7 +1515,6 @@ export class BattleSimulation {
       return false;
     }
 
-    // Prioritize damaged friendly Forward Radar Stations, then friendly Tanks/MLRS
     for (const r of this.radars) {
       if (r.team !== engineer.team || r.hp >= r.maxHp) continue;
       if (dist2D(engineer.x, engineer.z, r.x, r.z) <= maxRange) {
@@ -1258,7 +1544,6 @@ export class BattleSimulation {
             'radio',
             0,
           );
-          this.net.sendEvent('repair_event', { target: r.id });
         }
         return true;
       }
@@ -1371,28 +1656,39 @@ export class BattleSimulation {
     }
 
     const friendlyTeam = this.match.playerTeam;
+    const anyOnline = this.radars.some((r) => r.team === friendlyTeam && r.online);
+    if (!anyOnline) {
+      this.sound.playRadioStatic();
+      return {
+        ok: false,
+        reason: 'ALL Forward Radar Stations OFFLINE! Ground Engineers must repair a tower!',
+      };
+    }
+
+    if (this.net.isAuthoritative()) {
+      this.net.sendRadarAction({ action: 'fire_sam', targetId });
+      return { ok: true, reason: 'Transmitting SAM intercept order...' };
+    }
+
     const enemyTeam: Team = friendlyTeam === 'blue' ? 'red' : 'blue';
     let target: UnitEntity | null = null;
     if (targetId) {
-      target = this.units.find((u) => u.id === targetId && u.alive && u.team === enemyTeam) ?? null;
+      target =
+        this.units.find((u) => u.id === targetId && u.alive && u.team === enemyTeam) ?? null;
     }
     if (!target) {
-      // Pick closest enemy jet to friendly radar network
-      target = this.units.find((u) => u.alive && u.team === enemyTeam && u.role === 'jet') ?? null;
+      target =
+        this.units.find((u) => u.alive && u.team === enemyTeam && u.role === 'jet') ?? null;
     }
     if (!target) {
       return { ok: false, reason: 'No hostile aircraft currently in airspace.' };
     }
 
     const sector = sectorFromX(target.x);
-    let launcher = this.radars.find(
-      (r) => r.team === friendlyTeam && r.sector === sector && r.online,
-    );
+    const launcher =
+      this.radars.find((r) => r.team === friendlyTeam && r.sector === sector && r.online) ??
+      this.radars.find((r) => r.team === friendlyTeam && r.online);
     if (!launcher) {
-      launcher = this.radars.find((r) => r.team === friendlyTeam && r.online);
-    }
-    if (!launcher) {
-      this.sound.playRadioStatic();
       return {
         ok: false,
         reason: 'ALL Forward Radar Stations OFFLINE! Ground Engineers must repair a tower!',
@@ -1401,7 +1697,6 @@ export class BattleSimulation {
 
     this.match.samCooldown = 3.0;
     this.launchSamProjectile(friendlyTeam, launcher, target, 'player-radar');
-    this.net.sendEvent('sam_launch', { targetId: target.id, sector: launcher.sector });
     this.pushComms(
       'RADAR-CMD',
       'radar',
@@ -1450,6 +1745,10 @@ export class BattleSimulation {
   }
 
   pingLocation(x: number, z: number, label: string): void {
+    if (this.net.isAuthoritative()) {
+      this.net.sendRadarAction({ action: 'ping', x, z, label });
+      return;
+    }
     this.pings.push({
       id: `ping-${this.idCounter++}`,
       team: this.match.playerTeam,
@@ -1459,11 +1758,14 @@ export class BattleSimulation {
       ttl: 12,
     });
     this.sound.playRadarPing();
-    this.net.sendEvent('radar_ping', { x, z, label });
     this.pushComms('RADAR-CMD', 'radar', `Tactical Ping marked: ${label}`, 'radio', 0);
   }
 
   deployReconDrone(sector: SectorId): void {
+    if (this.net.isAuthoritative()) {
+      this.net.sendRadarAction({ action: 'recon_drone', sector });
+      return;
+    }
     this.match.reconSector = sector;
     this.match.reconDroneTimer = 15;
     this.sound.playRadarPing();
@@ -1480,6 +1782,15 @@ export class BattleSimulation {
     if (this.match.cruiseCooldown > 0) {
       return { ok: false, reason: 'Cruise missile battery recharging...' };
     }
+    if (this.net.isAuthoritative()) {
+      this.net.sendRadarAction({
+        action: 'cruise_strike',
+        x: targetX,
+        z: targetZ,
+      });
+      return { ok: true, reason: 'Cruise Strike Away' };
+    }
+
     this.match.cruiseCooldown = 14;
     const friendlyTeam = this.match.playerTeam;
     const startX = 0;
@@ -1526,7 +1837,6 @@ export class BattleSimulation {
       p.ttl -= dt;
       if (p.ttl <= 0) continue;
 
-      // Homing guidance for SAM, A2A, and Stinger rockets
       if (p.targetId && (p.kind === 'sam' || p.kind === 'a2a' || p.kind === 'rocket')) {
         const target = this.units.find((u) => u.id === p.targetId && u.alive);
         if (target) {
@@ -1568,7 +1878,6 @@ export class BattleSimulation {
   private checkProjectileHit(p: Projectile): boolean {
     const enemyTeam: Team = p.team === 'blue' ? 'red' : 'blue';
 
-    // 1. Direct unit hit check
     for (const u of this.units) {
       if (!u.alive || u.team !== enemyTeam || u.role === 'radar') continue;
       const hitRadius = u.role === 'ground' ? 2.1 : u.role === 'jet' ? 5.6 : 4.2;
@@ -1578,7 +1887,6 @@ export class BattleSimulation {
       }
     }
 
-    // 2. Forward Radar Station hit
     for (const r of this.radars) {
       if (r.team !== enemyTeam || r.hp <= 0) continue;
       if (dist2D(p.x, p.z, r.x, r.z) <= 8.5 && p.y <= 18) {
@@ -1587,7 +1895,6 @@ export class BattleSimulation {
       }
     }
 
-    // 3. Border Gate hit
     for (const g of this.gates) {
       if (g.breached) continue;
       if (Math.abs(p.z - g.z) <= 4.8 && Math.abs(p.x - g.x) <= 13 && p.y <= 11.5) {
@@ -1596,7 +1903,6 @@ export class BattleSimulation {
       }
     }
 
-    // 4. Main HQ hit
     const hq = this.hqs[enemyTeam];
     if (hq.hp > 0 && dist2D(p.x, p.z, hq.x, hq.z) <= 15 && p.y <= 14) {
       this.detonateSplash(p, p.x, p.y, p.z);
@@ -1623,7 +1929,6 @@ export class BattleSimulation {
       }
     }
 
-    // Damage enemy units
     for (const u of this.units) {
       if (!u.alive || u.team !== enemyTeam || u.role === 'radar') continue;
       const d =
@@ -1636,7 +1941,6 @@ export class BattleSimulation {
       }
     }
 
-    // Damage enemy Forward Radar Stations
     for (const r of this.radars) {
       if (r.team !== enemyTeam || r.hp <= 0) continue;
       if (dist2D(hx, hz, r.x, r.z) <= radius + 8) {
@@ -1661,7 +1965,6 @@ export class BattleSimulation {
       }
     }
 
-    // Alert if a friendly Forward Radar Station went offline
     const friendlyTeam = this.match.playerTeam;
     const friendlyLabel = friendlyTeam === 'blue' ? 'Blue' : 'Red';
     for (const r of this.radars) {
@@ -1677,7 +1980,6 @@ export class BattleSimulation {
       }
     }
 
-    // Damage Border Gates (Enforce 30% armor floor unless Ground/close Tank!)
     for (const g of this.gates) {
       if (g.breached) continue;
       if (dist2D(hx, hz, g.x, g.z) <= radius + 12) {
@@ -1724,7 +2026,6 @@ export class BattleSimulation {
       }
     }
 
-    // Damage Main Control Center HQ (85% shield until any Border Gate is breached)
     const hq = this.hqs[enemyTeam];
     if (hq.hp > 0 && dist2D(hx, hz, hq.x, hq.z) <= radius + 15) {
       const anyGateBreached = this.gates.some((g) => g.breached);
@@ -1735,13 +2036,24 @@ export class BattleSimulation {
 
   private applyUnitDamage(unit: UnitEntity, dmg: number, ownerId: string): void {
     unit.hp = Math.max(0, unit.hp - dmg);
-    if ((unit.role === 'tank' || unit.role === 'mlrs') && unit.hp > 0 && unit.hp <= unit.maxHp * 0.25) {
+    if (
+      (unit.role === 'tank' || unit.role === 'mlrs') &&
+      unit.hp > 0 &&
+      unit.hp <= unit.maxHp * 0.25
+    ) {
       unit.disabledTimer = Math.max(unit.disabledTimer, 6);
     }
     if (unit.hp <= 0) {
       unit.alive = false;
       unit.respawnTimer = unit.isPlayer ? 4.5 : 8.5;
-      this.spawnExplosion(unit.x, unit.y + 1.5, unit.z, unit.role === 'ground' ? 3.5 : 8.5, 0xef4444, 0.75);
+      this.spawnExplosion(
+        unit.x,
+        unit.y + 1.5,
+        unit.z,
+        unit.role === 'ground' ? 3.5 : 8.5,
+        0xef4444,
+        0.75,
+      );
       const killerTeam: Team = unit.team === 'blue' ? 'red' : 'blue';
       this.addScore(killerTeam, unit.role === 'ground' ? 30 : 85);
       if (ownerId === 'player-unit' || ownerId === 'player-radar') {
@@ -1766,9 +2078,14 @@ export class BattleSimulation {
     radius: number,
     color: number,
     ttl: number,
+    explicitId?: string,
   ): void {
+    const id = explicitId ?? `exp-${this.idCounter++}`;
+    if (explicitId && this.explosions.some((e) => e.id === explicitId)) {
+      return;
+    }
     this.explosions.push({
-      id: `exp-${this.idCounter++}`,
+      id,
       x,
       y,
       z,
@@ -1806,7 +2123,6 @@ export class BattleSimulation {
     if (!player) return;
 
     const friendlyTeam = this.match.playerTeam;
-    // Proximity voice from nearest friendly teammate within 35m
     const nearbyAlly = this.units.find(
       (u) =>
         u.alive &&
@@ -1828,7 +2144,6 @@ export class BattleSimulation {
       return;
     }
 
-    // Long-range sector radio check
     const sector = sectorFromX(player.x);
     const localRadar = this.radars.find((r) => r.team === friendlyTeam && r.sector === sector);
     if (localRadar && !localRadar.online) {
@@ -1844,54 +2159,16 @@ export class BattleSimulation {
   }
 
   sendQuickCallout(text: string): void {
+    if (this.net.isAuthoritative()) {
+      this.net.sendVoiceCallout(text);
+      return;
+    }
     const player = this.getPlayerUnit();
     const px = player?.x ?? 0;
     const pz = player?.z ?? (this.match.playerTeam === 'blue' ? -100 : 100);
-    this.deliverCommsRespectingRadar(
-      this.net.getCallsign(),
-      this.match.playerRole,
-      text,
-      px,
-      pz,
-    );
-    this.net.sendEvent('voice_callout', { text, x: px, z: pz });
-  }
-
-  private deliverCommsRespectingRadar(
-    sender: string,
-    role: RoleType,
-    text: string,
-    senderX: number,
-    senderZ: number,
-  ): void {
-    const player = this.getPlayerUnit();
-    if (!player) {
-      this.pushComms(sender, role, text, 'radio', 0);
-      return;
-    }
-
-    const d = Math.round(dist2D(player.x, player.z, senderX, senderZ));
-    if (d <= PROXIMITY_VOICE_RANGE) {
-      this.pushComms(sender, role, text, 'proximity', d);
-      return;
-    }
-
-    const playerSector = sectorFromX(player.x);
-    const station = this.radars.find(
-      (r) => r.team === this.match.playerTeam && r.sector === playerSector,
-    );
-    if (station && !station.online && this.match.playerRole !== 'radar') {
-      this.sound.playRadioStatic();
-      this.pushComms(
-        sender,
-        role,
-        `[STATIC — Sector ${playerSector.toUpperCase()} Radar Offline]`,
-        'jammed',
-        d,
-      );
-      return;
-    }
-    this.pushComms(sender, role, text, 'radio', d);
+    this.pushComms(this.net.getCallsign(), this.match.playerRole, text, 'proximity', 0);
+    void px;
+    void pz;
   }
 
   pushComms(
@@ -1955,24 +2232,31 @@ export class BattleSimulation {
     if (this.hqs.red.hp <= 0) {
       this.match.ended = true;
       this.match.winner = 'blue';
-      this.match.winReason = 'Blue Coalition breached the border and destroyed Red Main Control Center HQ!';
+      this.match.winReason =
+        'Blue Coalition breached the border and destroyed Red Main Control Center HQ!';
       return;
     }
     if (this.hqs.blue.hp <= 0) {
       this.match.ended = true;
       this.match.winner = 'red';
-      this.match.winReason = 'Red Iron Guard broke through and destroyed Blue Main Control Center HQ!';
+      this.match.winReason =
+        'Red Iron Guard broke through and destroyed Blue Main Control Center HQ!';
       return;
     }
 
     if (this.match.timeRemaining <= 0) {
       this.match.ended = true;
-      const blueBreaches = this.gates.filter((g) => g.breached && g.breachedBy === 'blue').length;
-      const redBreaches = this.gates.filter((g) => g.breached && g.breachedBy === 'red').length;
+      const blueBreaches = this.gates.filter(
+        (g) => g.breached && g.breachedBy === 'blue',
+      ).length;
+      const redBreaches = this.gates.filter(
+        (g) => g.breached && g.breachedBy === 'red',
+      ).length;
 
       if (blueBreaches !== redBreaches) {
         this.match.winner = blueBreaches > redBreaches ? 'blue' : 'red';
-        const winnerName = this.match.winner === 'blue' ? 'Blue Coalition' : 'Red Iron Guard';
+        const winnerName =
+          this.match.winner === 'blue' ? 'Blue Coalition' : 'Red Iron Guard';
         this.match.winReason = `Match timer expired — ${winnerName} breached more Border Gates (${blueBreaches} vs ${redBreaches})!`;
         return;
       }

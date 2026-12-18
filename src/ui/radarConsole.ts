@@ -10,6 +10,7 @@ export class RadarConsole {
   private cursorWorldX = 0;
   private cursorWorldZ: number | null = null;
   private minimized = false;
+  private lastServerNote = '';
 
   constructor(params: {
     canvas: HTMLCanvasElement;
@@ -240,12 +241,31 @@ export class RadarConsole {
       }
     }
 
+    // Draw phantom Decoy Jammer aircraft blips projected by enemy engineers
+    for (const d of sim.decoys) {
+      if (d.team !== enemyTeam) continue;
+      const [dx, dy] = this.worldToCanvas(d.x, d.z, w, h);
+      ctx.fillStyle = '#f87171';
+      ctx.beginPath();
+      ctx.moveTo(dx, dy - 6);
+      ctx.lineTo(dx + 5, dy + 4);
+      ctx.lineTo(dx - 5, dy + 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+
     // Draw active SAMs & Cruise missiles
     for (const p of sim.projectiles) {
       if (p.kind !== 'sam' && p.kind !== 'cruise' && p.kind !== 'a2a') continue;
       const [px, py] = this.worldToCanvas(p.x, p.z, w, h);
       ctx.fillStyle = p.kind === 'sam' ? '#22d3ee' : '#facc15';
       ctx.fillRect(px - 2, py - 2, 4, 4);
+    }
+
+    const serverNote = sim.getLastRadarStatusNote();
+    if (serverNote && serverNote !== this.lastServerNote) {
+      this.lastServerNote = serverNote;
+      this.readoutEl.textContent = serverNote;
     }
 
     // Cursor crosshair

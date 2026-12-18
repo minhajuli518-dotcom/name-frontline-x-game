@@ -159,8 +159,64 @@ button:active {
 
 .mode-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+}
+
+.room-bar {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: hsla(214, 22%, 10%, 0.78);
+  border: 1px solid var(--border-subtle);
+}
+
+.room-bar-label {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+#room-code-input {
+  flex: 1 1 150px;
+  min-width: 135px;
+  max-width: 220px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-deep);
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+#room-code-input:focus {
+  outline: none;
+  border-color: var(--blue-team);
+}
+
+.room-mini-btn {
+  padding: 6px 10px;
+  font-size: 0.76rem;
+}
+
+.hud-net-chip {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: hsla(214, 24%, 11%, 0.9);
+  border: 1px solid var(--border-subtle);
+  color: var(--radar-phosphor);
+  white-space: nowrap;
 }
 
 .mode-btn {
@@ -173,12 +229,12 @@ button:active {
 }
 
 .mode-btn strong {
-  font-size: 0.98rem;
+  font-size: 0.96rem;
   color: var(--text-main);
 }
 
 .mode-btn span {
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--text-muted);
 }
 
@@ -885,7 +941,8 @@ button:active {
     min-width: 78px;
   }
 
-  .radar-leds {
+  .radar-leds,
+  .hud-net-chip {
     display: none;
   }
 

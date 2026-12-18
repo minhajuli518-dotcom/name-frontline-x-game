@@ -59,6 +59,12 @@ export class TouchControls {
 
   private bindKeyboard(): void {
     window.addEventListener('keydown', (e) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
       this.callbacks.onFirstInteraction?.();
       this.keys.add(e.code);
 
