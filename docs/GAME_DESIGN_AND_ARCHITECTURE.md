@@ -70,6 +70,18 @@ Every stat-critical tool is unlockable through normal match credits; purchases a
 
 | Stage | Target Stack | Scope |
 | :--- | :--- | :--- |
-| **Stage 1 (Current Prototype)** | **Three.js + TypeScript + Vite + Embedded `ws` Room Relay** | Playable 3D mobile-touch & desktop prototype supporting all 5 roles, 5v5 & 50v50 AI scaling, 3-Phase breach rules, Radar SAM console, vehicle/radar repair, and live room state sync. |
-| **Stage 2 (Live 5v5 Alpha)** | WebRTC DataChannels + Spatial WebAudio / SFU (LiveKit) | 10 real players over mobile browsers with real-time proximity microphone audio (`PannerNode` / spatial attenuation) and authoritative server hit validation. |
-| **Stage 3 (50v50 Native iOS & Android)** | **Unity 6 (C# + URP Mobile)** + **Photon Fusion 2 / FishNet** + **Agora / Vivox** | Native 60 FPS mobile client using GPU instancing for 100-player battlefields, server-authoritative interest management (relevancy culling for 50v50 bandwidth), spatial 3D voice channels (35m radius + sector radio bus), PlayFab/Firebase Store & Battle Pass backend. |
+| **Stage 1 (Milestone M1 — Completed)** | **Three.js + TypeScript + Vite** | Playable 3D mobile-touch & desktop prototype supporting all 5 roles, 3-Phase breach rules, Radar SAM console, and vehicle/radar repair. |
+| **Stage 2A (PR #2 — Current Authoritative Netcode)** | **Headless `20 Hz` Node/TS Authoritative Server + `ws` Gateway** | Intent-only client protocol, isolated `5v5` / `20v20` / `50v50` match rooms with AI backfill & 90s reconnect tokens, server-side hit/repair/breach validation, anti-speed-hack movement budgets, and server-enforced Radar Fog-of-War + 50v50 spatial interest culling. |
+| **Stage 2B (Next — Live Spatial Voice)** | **WebRTC DataChannels / SFU + Spatial WebAudio (`PannerNode`)** | Real-time microphone positional voice attenuated across `35m` proximity plus radar-gated team radio channels. |
+| **Stage 3 (50v50 Native iOS & Android)** | **Unity 6 (C# + URP Mobile)** + **Photon Fusion 2 / FishNet** + **Agora / Vivox** | Native 60 FPS mobile client using GPU instancing for 100-player battlefields, porting the Stage 2A authoritative room, interest management, and fog-of-war rules directly to dedicated native servers with PlayFab/Firebase persistence. |
+
+---
+
+## 7. Authoritative 50v50-Ready Multiplayer Architecture (PR #2)
+
+Every system in `server/` is designed around the **100-player (`50v50`) architectural rule**:
+
+1. **Zero Client Trust (`src/net/protocol.ts`):** Clients cannot transmit `player_state` positions, HP, or damage events. Legacy `player_state` packets are explicitly rejected. Clients transmit sequenced `input_cmd` and tactical intent envelopes sanitized for bounds, `NaN`/`Infinity`, and spin-rate limits.
+2. **Anti-Speed-Hack Time Budgets (`server/authoritativeRoom.ts`):** Each player session receives a refilling movement time budget tied strictly to the server's `20 Hz` (`50 ms`) simulation clock, preventing high-rate packet flooding from accelerating unit travel speed.
+3. **Isolated Matchmaking Rooms, AI Backfill & Mobile Session Recovery (`server/roomManager.ts`):** Rooms support `5v5` (10 slots), `20v20` (40 slots), and `50v50` (100 slots) via public queues (`PUB-*`) or private squad codes (`SQD-*`). Joining players claim AI backfill slots seamlessly; dropped mobile connections retain a `90s` session token lease while AI temporarily protects the unit.
+4. **Server-Enforced Radar Fog-of-War & 50v50 Spatial Culling (`server/interestFilter.ts`):** When a team's Forward Radar Station drops below `25% HP` (`online = false`), deep-sector enemy units in that lane are stripped from outbound `world_snapshot` packets unless within direct line-of-sight, swept by a Recon Drone, or spotted by a nearby radio-linked teammate. Distant ground units and high-rate projectiles beyond spatial relevancy radii are culled in `50v50` rooms to bound per-client bandwidth.

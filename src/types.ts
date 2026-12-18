@@ -1,5 +1,5 @@
 export type Team = 'blue' | 'red';
-export type BattleMode = '5v5' | '50v50';
+export type BattleMode = '5v5' | '20v20' | '50v50';
 export type RoleType = 'ground' | 'tank' | 'mlrs' | 'jet' | 'radar';
 export type SectorId = 'alpha' | 'bravo' | 'charlie';
 export type GroundWeapon = 'rifle' | 'stinger' | 'repair';
@@ -25,12 +25,64 @@ export const BLUE_HQ_Z = -215;
 export const RED_HQ_Z = 215;
 export const PROXIMITY_VOICE_RANGE = 35;
 
+export interface RoleQuotas {
+  radar: number;
+  jet: number;
+  tank: number;
+  mlrs: number;
+  ground: number;
+}
+
+export const MODE_QUOTAS: Record<BattleMode, RoleQuotas> = {
+  '5v5': { radar: 1, jet: 1, tank: 1, mlrs: 1, ground: 1 },
+  '20v20': { radar: 1, jet: 3, tank: 3, mlrs: 2, ground: 11 },
+  '50v50': { radar: 2, jet: 8, tank: 8, mlrs: 4, ground: 28 },
+};
+
+export const MODE_MAX_PLAYERS: Record<BattleMode, number> = {
+  '5v5': 10,
+  '20v20': 40,
+  '50v50': 100,
+};
+
+export const MATCH_DURATION_BY_MODE: Record<BattleMode, number> = {
+  '5v5': 600,
+  '20v20': 840,
+  '50v50': 1080,
+};
+
+export const MAX_HP_BY_ROLE: Record<RoleType, number> = {
+  ground: 140,
+  tank: 620,
+  mlrs: 440,
+  jet: 320,
+  radar: 1000,
+};
+
+export const ARMORY_ITEM_COSTS: Record<ToolId | HudThemeId | CamoId, number> = {
+  standard_wrench: 0,
+  heavy_welder: 220,
+  repair_drone: 350,
+  decoy_jammer: 280,
+  phosphor_green: 0,
+  desert_amber: 160,
+  savanna_tan: 0,
+  night_ops: 180,
+};
+
+export function sectorFromX(x: number): SectorId {
+  if (x < -58) return 'alpha';
+  if (x > 58) return 'charlie';
+  return 'bravo';
+}
+
 export interface UnitEntity {
   id: string;
   team: Team;
   role: RoleType;
   isPlayer: boolean;
   isRemotePeer: boolean;
+  ownerPlayerId?: string | null;
   callsign: string;
   x: number;
   y: number;

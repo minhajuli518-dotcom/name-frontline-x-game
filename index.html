@@ -30,15 +30,35 @@
           </header>
 
           <div>
-            <p class="section-label">1. Select Battle Scale</p>
+            <p class="section-label">1. Select Battle Scale &amp; Authoritative Match Room</p>
             <div class="mode-row">
               <button id="mode-5v5" type="button" class="mode-btn active">
                 <strong>5v5 Tactical Squad</strong>
-                <span>1 Radar SAM Commander + 4 Flex Air, Armor &amp; Ground Combat Engineers</span>
+                <span>10 Slots: 1 Radar Cmdr + 4 Flex Air, Armor &amp; Ground Engineers/side</span>
+              </button>
+              <button id="mode-20v20" type="button" class="mode-btn">
+                <strong>20v20 Combined Ops</strong>
+                <span>40 Slots: 1 Radar Cmdr, 3 Jets, 3 Tanks, 2 MLRS &amp; 11 Infantry/side</span>
               </button>
               <button id="mode-50v50" type="button" class="mode-btn">
                 <strong>50v50 Grand War</strong>
-                <span>100 Combatants: 2 Radar Cmdrs, 8 Jets, 8 Tanks, 4 MLRS &amp; 28 Infantry/side</span>
+                <span>100 Slots: 2 Radar Cmdrs, 8 Jets, 8 Tanks, 4 MLRS &amp; 28 Infantry/side</span>
+              </button>
+            </div>
+            <div class="room-bar">
+              <label for="room-code-input" class="room-bar-label">Match Room:</label>
+              <input
+                id="room-code-input"
+                type="text"
+                maxlength="10"
+                placeholder="AUTO (Public Queue)"
+                aria-label="Squad Room Code"
+              />
+              <button id="btn-auto-room" type="button" class="btn-secondary room-mini-btn">
+                Public Queue
+              </button>
+              <button id="btn-random-room" type="button" class="btn-secondary room-mini-btn">
+                New Squad Code
               </button>
             </div>
           </div>
@@ -136,6 +156,9 @@
           </div>
 
           <div class="hud-top-actions">
+            <span id="hud-net-telemetry" class="hud-net-chip" title="Authoritative 20Hz Server Telemetry">
+              20Hz AUTH
+            </span>
             <button id="btn-switch-role" type="button" class="hud-mini-btn">Role</button>
             <button id="btn-hud-armory" type="button" class="hud-mini-btn">Armory</button>
             <button id="btn-mute" type="button" class="hud-mini-btn">Audio On</button>
